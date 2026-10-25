@@ -1,12 +1,24 @@
-import whatsapp from 'whatsapp-web.js';
+import {
+  makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  jidNormalizedUser,
+} from '@whiskeysockets/baileys';
+import pino from 'pino';
+import { EventEmitter } from 'node:events';
 import { routeEvent, responsePlan, logDecision } from './core.js';
 import { createHttpBackend } from './backend.js';
 import { log, logError } from './logger.js';
 import qrcode from 'qrcode-terminal';
 
-const { Client, LocalAuth } = whatsapp;
-
-export function createWhatsAppGateway({ onPayload, backendUrl, backendToken, onError = console.error } = {}) {
+export function createWhatsAppGateway({
+  onPayload,
+  backendUrl,
+  backendToken,
+  onError = console.error,
+  authDir = './.baileys_auth',
+} = {}) {
   const handlePayload = onPayload ?? createHttpBackend({ url: backendUrl, token: backendToken });
   const seen = new Map();
   const senderWindows = new Map();
@@ -21,75 +33,106 @@ export function createWhatsAppGateway({ onPayload, backendUrl, backendToken, onE
   let botIds = [];
   let ready = false;
   let disconnectTimer;
+  let sock = null;
   const configuredDisconnectExitMs = Number(process.env.DISCONNECT_EXIT_MS);
   const disconnectExitMs = configuredDisconnectExitMs > 0 ? configuredDisconnectExitMs : 60_000;
-  const executablePath = process.env.CHROME_BIN || (process.platform === 'linux' ? '/usr/bin/chromium' : undefined);
-  const client = new Client({
-    authStrategy: new LocalAuth(),
-    puppeteer: {
-      headless: true,
-      ...(executablePath ? { executablePath } : {}),
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--no-first-run',
-        '--no-zygote',
-      ],
-    },
-  });
 
-  client.on('qr', qr => qrcode.generate(qr, { small: true }));
+  const emitter = new EventEmitter();
 
-  client.on('ready', async () => {
-    ready = true;
-    clearTimeout(disconnectTimer);
-    disconnectTimer = undefined;
-    botId = client.info?.wid?._serialized ? client.info.wid._serialized.replace(/:\d+@/, '@') : '';
-    let lid = '';
-    try {
-      lid = await client.pupPage.evaluate(() => {
-        try {
-          const { getMaybeMeLidUser } = window.require('WAWebUserPrefsMeUser');
-          const lidUser = getMaybeMeLidUser();
-          return lidUser?._serialized ? lidUser._serialized.replace(/:\d+@/, '@') : '';
-        } catch {
-          return '';
-        }
-      });
-    } catch {}
-    botIds = [botId, lid].filter(Boolean);
-    client.sendPresenceAvailable().catch(() => {});
-    log('gateway_ready', { bot_id: botId, bot_lid: lid });
-  });
-
-  client.on('disconnected', reason => {
-    ready = false;
-    log('gateway_disconnected', { reason });
+  function scheduleDisconnectExit() {
     clearTimeout(disconnectTimer);
     disconnectTimer = setTimeout(() => {
       log('gateway_disconnect_restart_requested', { delay_ms: disconnectExitMs });
       process.exit(1);
     }, disconnectExitMs);
     disconnectTimer.unref?.();
-  });
+  }
 
-  client.on('auth_failure', message => {
-    ready = false;
-    log('gateway_auth_failure', { message });
-  });
+  async function connectSocket() {
+    if (stopping) return;
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    const { version: waVersion } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307] }));
 
-  client.on('message', async message => {
+    sock = makeWASocket({
+      version: waVersion,
+      auth: state,
+      logger: pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' }),
+      printQRInTerminal: false,
+      generateHighQualityLinkPreview: false,
+      syncFullHistory: false,
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', update => {
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) {
+        qrcode.generate(qr, { small: true });
+        emitter.emit('qr', qr);
+      }
+
+      if (connection === 'open') {
+        ready = true;
+        clearTimeout(disconnectTimer);
+        disconnectTimer = undefined;
+
+        const userJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+        botId = userJid.replace(/@s\.whatsapp\.net$/, '@c.us');
+        const lid = sock.user?.lid ? jidNormalizedUser(sock.user.lid).replace(/@lid$/, '@c.us') : '';
+        const rawLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
+        botIds = [...new Set([botId, userJid, lid, rawLid])].filter(Boolean);
+
+        emitter.emit('ready');
+        log('gateway_ready', { bot_id: botId, bot_lid: lid });
+      }
+
+      if (connection === 'close') {
+        ready = false;
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+
+        emitter.emit('disconnected', lastDisconnect?.error);
+        log('gateway_disconnected', { status_code: statusCode, is_logged_out: isLoggedOut });
+
+        if (isLoggedOut) {
+          log('gateway_auth_failure', { message: 'Logged out from WhatsApp' });
+          emitter.emit('auth_failure', 'Logged out');
+          scheduleDisconnectExit();
+          return;
+        }
+
+        scheduleDisconnectExit();
+
+        if (!stopping) {
+          setTimeout(() => {
+            if (!stopping) {
+              connectSocket().catch(err => logError('gateway_reconnect_failed', err));
+            }
+          }, 3000);
+        }
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify' && type !== 'append') return;
+      for (const message of messages) {
+        if (message.key?.fromMe) continue;
+        await processIncomingMessage(message);
+      }
+    });
+  }
+
+  async function processIncomingMessage(message) {
     if (stopping || pending >= 100) {
-      log('message_dropped_queue_full', { pending, message_id: message.id?._serialized });
+      const id = message.key?.id || message.id?._serialized;
+      log('message_dropped_queue_full', { pending, message_id: id });
       return;
     }
     pending += 1;
     try {
-      const event = await normalizeWhatsAppMessage(message);
-
+      const event = await normalizeWhatsAppMessage(message, sock);
       if (!event) return;
+
       const now = Date.now();
       const sender = event.senderId || event.chatId;
       const window = senderWindows.get(sender) ?? { started: now, count: 0 };
@@ -100,6 +143,7 @@ export function createWhatsAppGateway({ onPayload, backendUrl, backendToken, onE
         log('message_dropped_rate_limit', { sender_id: sender });
         return;
       }
+
       for (const [id, expires] of seen) {
         if (expires <= now) seen.delete(id);
         else break;
@@ -109,6 +153,7 @@ export function createWhatsAppGateway({ onPayload, backendUrl, backendToken, onE
           if (now - win.started >= RATE_WINDOW_MS) senderWindows.delete(senderId);
         }
       }
+
       const ids = new Set(seen.keys());
       const decision = routeEvent(event, botIds.length ? botIds : botId, ids);
       if (decision.logs.includes('ignored_group_no_mention')) return;
@@ -120,115 +165,269 @@ export function createWhatsAppGateway({ onPayload, backendUrl, backendToken, onE
 
       if (decision.action !== 'process') return;
 
-      // Start typing state so users know the assistant is processing
-      await sendTypingState(client, message, event.chatId);
+      // Mark message as read only when bot processes it (DM or Group mention)
+      if (sock && message.key) {
+        await sock.readMessages([message.key]).catch(() => {});
+      }
+
+      // Start typing state
+      await sendTypingState(sock, event.chatId);
 
       const { _redacted, is_unsafe_request, _has_other_mentions, ...backendPayload } = decision.payload;
       const result = await handlePayload?.(backendPayload);
 
       if (result == null) return;
       const plan = responsePlan(decision.payload, result);
+
       // Keep typing active during the 1-2s delay before sending response
-      await sendTypingState(client, message, event.chatId);
+      await sendTypingState(sock, event.chatId);
       await new Promise(resolve => setTimeout(resolve, plan.delayMs));
 
+      const targetChatJid = event.chatId.replace(/@c\.us$/, '@s.whatsapp.net');
+      const targetMentions = (plan.mentions || []).map(id => String(id).replace(/@c\.us$/, '@s.whatsapp.net'));
+
       try {
-        await message.reply(plan.send, undefined, { mentions: plan.mentions });
+        if (typeof message.reply === 'function') {
+          await message.reply(plan.send, undefined, { mentions: plan.mentions });
+        } else if (sock) {
+          await sock.sendMessage(targetChatJid, {
+            text: plan.send,
+            mentions: targetMentions,
+          });
+        }
         if (plan.mentions.length) logDecision('response_sender_mention_added', decision.payload);
       } catch (error) {
         if (plan.mentions.length) logDecision('response_sender_mention_failed', decision.payload);
-        await message.reply(plan.send);
+        if (typeof message.reply === 'function') {
+          await message.reply(plan.send);
+        } else if (sock) {
+          await sock.sendMessage(targetChatJid, { text: plan.send });
+        }
+      } finally {
+        await stopTypingState(sock, event.chatId);
       }
     } catch (error) {
-      logError('message_processing_failed', error, { message_id: message.id?._serialized });
+      const id = message.key?.id || message.id?._serialized;
+      logError('message_processing_failed', error, { message_id: id });
       onError(error);
     } finally {
       pending -= 1;
     }
-  });
+  }
+
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    clearTimeout(disconnectTimer);
+    log('gateway_shutdown_started', { pending });
+    const shutdownStart = Date.now();
+    while (pending > 0 && Date.now() - shutdownStart < 3000) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (sock) {
+      try {
+        sock.ev.removeAllListeners('connection.update');
+        sock.ev.removeAllListeners('creds.update');
+        sock.ev.removeAllListeners('messages.upsert');
+        sock.end(undefined);
+      } catch {}
+      sock = null;
+    }
+    log('gateway_shutdown_completed');
+  };
+
+  const client = {
+    on: (event, handler) => { emitter.on(event, handler); return client; },
+    off: (event, handler) => { emitter.off(event, handler); return client; },
+    emit: (event, ...args) => emitter.emit(event, ...args),
+    destroy: async () => { await stop(); },
+    getSocket: () => sock,
+  };
 
   return {
     client,
-    start: async () => { log('gateway_starting'); await client.initialize(); },
+    start: async () => {
+      log('gateway_starting');
+      await connectSocket();
+    },
     health: () => ({ ready, stopping, pending }),
-    stop: async () => {
-      if (stopping) return;
-      stopping = true;
-      clearTimeout(disconnectTimer);
-      log('gateway_shutdown_started', { pending });
-      const shutdownStart = Date.now();
-      while (pending > 0 && Date.now() - shutdownStart < 3000) {
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-      await Promise.race([
-        client.destroy(),
-        new Promise(resolve => setTimeout(() => {
-          log('gateway_shutdown_timeout', { timeout_ms: 5000 });
-          resolve();
-        }, 5000)),
-      ]);
-      log('gateway_shutdown_completed');
-    },
+    stop,
   };
 }
 
-export async function normalizeWhatsAppMessage(message) {
-  if (message.fromMe) return null;
-  if (message.type !== 'chat' && !(message.hasMedia && message.body)) return null;
-  let chat;
-  try {
-    chat = await message.getChat();
-  } catch {
-    chat = null;
-  }
-  const isGroup = chat ? chat.isGroup : (message.from?.endsWith('@g.us') || Boolean(message.author));
-  const chatId = chat?.id?._serialized || message.from || '';
-  const quoted = message.hasQuotedMsg ? await message.getQuotedMessage().catch(() => null) : null;
-  const messageId = message.id?._serialized || message.id?.id || (typeof message.id === 'string' ? message.id : '');
-  return message.hasMedia && !message.body ? null : {
-    _chat: chat,
-    chatType: isGroup ? 'group' : 'dm',
-    chatId,
-    senderId: message.author ?? message.from ?? '',
-    messageId,
-    text: message.body ?? '',
-    mentionedJid: message.mentionedIds || message._data?.mentionedJidList,
-    quotedMessage: quoted && {
-      messageId: quoted.id?._serialized || quoted.id?.id || (typeof quoted.id === 'string' ? quoted.id : ''),
-      senderId: quoted.author ?? quoted.from ?? '',
-      text: quoted.body ?? '',
-    },
-  };
-}
+const groupMetadataCache = new Map();
 
-async function sendTypingState(client, message, chatId) {
-  if (!chatId) return;
-  try {
-    if (client?.pupPage && !client.pupPage.isClosed?.()) {
-      const sent = await client.pupPage.evaluate(async targetChatId => {
-        try {
-          if (window.WWebJS?.sendChatstate) {
-            await window.WWebJS.sendChatstate('typing', targetChatId);
-            return true;
-          }
-          const ChatState = window.require?.('WAWebChatStateBridge');
-          const WidFactory = window.require?.('WAWebWidFactory');
-          if (ChatState && WidFactory) {
-            const wid = WidFactory.createWid(targetChatId);
-            await ChatState.sendChatStateComposing(wid);
-            return true;
-          }
-        } catch {}
-        return false;
-      }, chatId).catch(() => false);
-      if (sent) return;
+async function resolvePn(sock, chatId, jid) {
+  if (!jid) return '';
+  const jidStr = String(jid);
+  if (!jidStr.endsWith('@lid')) return jidStr;
+
+  if (sock?.user?.lid) {
+    const botLidUser = String(sock.user.lid).replace(/:\d+@/, '@').split('@')[0];
+    const targetLidUser = jidStr.replace(/:\d+@/, '@').split('@')[0];
+    if (botLidUser && targetLidUser && botLidUser === targetLidUser) {
+      return sock.user.id ? jidNormalizedUser(sock.user.id) : jidStr;
     }
+  }
+
+  try {
+    const pn = await sock?.signalRepository?.lidMapping?.getPNForLID(jidStr);
+    if (pn) return jidNormalizedUser(pn);
   } catch {}
 
   try {
-    const chat = await message?.getChat?.().catch(() => null);
-    if (chat && typeof chat.sendStateTyping === 'function') {
-      await chat.sendStateTyping().catch(() => {});
+    if (sock && chatId && chatId.endsWith('@g.us')) {
+      let cached = groupMetadataCache.get(chatId);
+      if (!cached || Date.now() - cached.time > 5 * 60 * 1000) {
+        const meta = await sock.groupMetadata(chatId).catch(() => null);
+        if (meta) {
+          cached = { meta, time: Date.now() };
+          groupMetadataCache.set(chatId, cached);
+        }
+      }
+      const participants = cached?.meta?.participants;
+      if (Array.isArray(participants)) {
+        const cleanTarget = jidStr.replace(/:\d+@/, '@').split('@')[0];
+        const found = participants.find(p => {
+          const pLid = p.lid ? String(p.lid).replace(/:\d+@/, '@').split('@')[0] : '';
+          return pLid && pLid === cleanTarget;
+        });
+        if (found?.id && !found.id.endsWith('@lid')) {
+          return jidNormalizedUser(found.id);
+        }
+      }
     }
+  } catch {}
+
+  return jidStr;
+}
+
+export async function normalizeWhatsAppMessage(message, sock = null) {
+  if (!message) return null;
+  if (message.fromMe || message.key?.fromMe) return null;
+
+  if (message.type && message.type !== 'chat' && !(message.hasMedia && message.body)) {
+    return null;
+  }
+
+  const chatId = message.key?.remoteJid
+    || message.chat?.id?._serialized
+    || message.from
+    || '';
+
+  const isGroup = chatId.endsWith('@g.us')
+    || Boolean(message.key?.participant)
+    || Boolean(message.author)
+    || Boolean(message.chat?.isGroup);
+
+  let senderId = message.key?.participant
+    || message.author
+    || message.participant
+    || message.from
+    || chatId;
+
+  if (senderId && senderId.endsWith('@lid') && sock) {
+    senderId = await resolvePn(sock, chatId, senderId);
+  }
+
+  const messageId = message.key?.id
+    || message.id?._serialized
+    || message.id?.id
+    || (typeof message.id === 'string' ? message.id : '');
+
+  let text = '';
+  let mentionedJid = [];
+  let quoted = null;
+  let hasMedia = false;
+
+  if (message.message) {
+    let msgObj = message.message;
+    if (msgObj.ephemeralMessage?.message) msgObj = msgObj.ephemeralMessage.message;
+    if (msgObj.viewOnceMessage?.message) msgObj = msgObj.viewOnceMessage.message;
+    if (msgObj.viewOnceMessageV2?.message) msgObj = msgObj.viewOnceMessageV2.message;
+    if (msgObj.documentWithCaptionMessage?.message) msgObj = msgObj.documentWithCaptionMessage.message;
+
+    text = msgObj.conversation
+      || msgObj.extendedTextMessage?.text
+      || msgObj.imageMessage?.caption
+      || msgObj.videoMessage?.caption
+      || msgObj.documentMessage?.caption
+      || '';
+
+    const ctx = msgObj.extendedTextMessage?.contextInfo
+      || msgObj.imageMessage?.contextInfo
+      || msgObj.videoMessage?.contextInfo;
+
+    if (ctx?.mentionedJid) {
+      mentionedJid = ctx.mentionedJid;
+      if (Array.isArray(mentionedJid) && sock) {
+        mentionedJid = await Promise.all(
+          mentionedJid.map(id => (id && id.endsWith('@lid') ? resolvePn(sock, chatId, id) : id))
+        );
+      }
+    }
+
+    if (ctx?.quotedMessage) {
+      const qInner = ctx.quotedMessage.ephemeralMessage?.message || ctx.quotedMessage;
+      const qText = qInner.conversation
+        || qInner.extendedTextMessage?.text
+        || qInner.imageMessage?.caption
+        || qInner.videoMessage?.caption
+        || '';
+      quoted = {
+        messageId: ctx.stanzaId || '',
+        senderId: ctx.participant || '',
+        text: qText,
+      };
+    }
+
+    hasMedia = Boolean(msgObj.imageMessage || msgObj.videoMessage || msgObj.audioMessage || msgObj.documentMessage || msgObj.stickerMessage);
+  } else {
+    text = message.body ?? '';
+    mentionedJid = message.mentionedIds || message._data?.mentionedJidList || [];
+    if (message.hasQuotedMsg && typeof message.getQuotedMessage === 'function') {
+      try {
+        const q = await message.getQuotedMessage();
+        if (q) {
+          quoted = {
+            messageId: q.id?._serialized || q.id?.id || (typeof q.id === 'string' ? q.id : ''),
+            senderId: q.author ?? q.from ?? '',
+            text: q.body ?? '',
+          };
+        }
+      } catch {}
+    } else if (message.quotedMessage) {
+      quoted = message.quotedMessage;
+    }
+    hasMedia = Boolean(message.hasMedia);
+  }
+
+  if (hasMedia && !text) return null;
+
+  return {
+    _raw: message,
+    chatType: isGroup ? 'group' : 'dm',
+    chatId,
+    senderId,
+    messageId,
+    text,
+    mentionedJid,
+    quotedMessage: quoted,
+  };
+}
+
+async function sendTypingState(sock, chatId) {
+  if (!sock || !chatId) return;
+  const targetJid = chatId.replace(/@c\.us$/, '@s.whatsapp.net');
+  try {
+    await sock.sendPresenceUpdate('composing', targetJid);
+  } catch {}
+}
+
+async function stopTypingState(sock, chatId) {
+  if (!sock || !chatId) return;
+  const targetJid = chatId.replace(/@c\.us$/, '@s.whatsapp.net');
+  try {
+    await sock.sendPresenceUpdate('paused', targetJid);
   } catch {}
 }

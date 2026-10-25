@@ -12,7 +12,25 @@ function cleanJid(jid) {
   if (typeof jid === 'object') {
     jid = jid._serialized || jid.id || jid.user || '';
   }
-  return String(jid ?? '').replace(/:\d+@/, '@').replace(/@s\.whatsapp\.net$/, '@c.us');
+  return String(jid ?? '')
+    .replace(/:\d+@/, '@')
+    .replace(/@(s\.whatsapp\.net|lid)$/, '@c.us');
+}
+
+function isBotMatch(id, botList) {
+  if (!id) return false;
+  const cleaned = cleanJid(id);
+  const idNum = String(id).replace(/[^0-9]/g, '');
+  for (const bot of botList) {
+    if (!bot) continue;
+    const cleanedBot = cleanJid(bot);
+    if (cleaned === cleanedBot || id === bot) return true;
+    const botNum = String(bot).replace(/[^0-9]/g, '');
+    if (idNum && botNum && idNum.length >= 7 && botNum.length >= 7 && idNum === botNum) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function asIds(value) {
@@ -51,8 +69,8 @@ export function normalizeEvent(event, botId) {
   const mentioned = asIds(event.mentionedJid ?? event.mentions);
   const text = textOf(event.message ?? event);
   const isTagAll = chatType === 'group' && isTagAllBroadcast(text, mentioned);
-  const hasBotMention = (mentioned.some(id => botList.includes(id)) || fallbackMention(text, botList, mentioned)) && !isTagAll;
-  const normalizedMentions = hasBotMention && !mentioned.some(id => botList.includes(id)) && primaryBot ? [...mentioned, primaryBot] : mentioned;
+  const hasBotMention = (mentioned.some(id => isBotMatch(id, botList)) || fallbackMention(text, botList, mentioned)) && !isTagAll;
+  const normalizedMentions = hasBotMention && !mentioned.some(id => isBotMatch(id, botList)) && primaryBot ? [...mentioned, primaryBot] : mentioned;
   const strippedText = stripBotMentions(text, botList);
   const cleanText = redact(strippedText);
   const reply = normalizeReply(event.quotedMessage ?? event.quoted);
@@ -65,12 +83,17 @@ export function normalizeEvent(event, botId) {
     message_id: String(event.messageId ?? event.id ?? ''),
     text: cleanText.text,
     is_bot_mentioned: chatType === 'dm' || hasBotMention,
-    mentioned_bot_ids: isTagAll ? [] : normalizedMentions.filter(id => botList.includes(id)),
+    mentioned_bot_ids: isTagAll ? [] : normalizedMentions.filter(id => isBotMatch(id, botList)),
     reply,
-    response_mentions: chatType === 'group' && hasBotMention ? [...new Set([sender, ...normalizedMentions.filter(id => !botList.includes(id))])].slice(0, 3).filter(Boolean) : [],
+    response_mentions: chatType === 'group' && hasBotMention
+      ? [...new Set([sender, ...normalizedMentions])]
+          .filter(id => !isBotMatch(id, botList))
+          .slice(0, 3)
+          .filter(Boolean)
+      : [],
     is_unsafe_request: isUnsafeRequest(text),
     is_tag_all: isTagAll,
-    _has_other_mentions: mentioned.some(id => !botList.includes(id)),
+    _has_other_mentions: mentioned.some(id => !isBotMatch(id, botList)),
     _redacted: cleanText.changed || Boolean(reply && redact(textOf(event.quotedMessage ?? event.quoted)).changed),
   };
 }

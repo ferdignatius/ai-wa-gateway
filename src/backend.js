@@ -46,6 +46,10 @@ export function createHttpBackend({
       if (payload.reply?.text) {
         content = `[In reply to: "${payload.reply.text}"]\n${content}`;
       }
+      content = content.trim();
+      if (!content) {
+        content = 'Halo';
+      }
       messages.push({ role: 'user', content });
 
       requestBody = {
@@ -70,7 +74,12 @@ export function createHttpBackend({
           signal: controller.signal,
         });
         if (!response.ok) {
-          const error = new Error(`Backend HTTP ${response.status}`);
+          let errorDetail = '';
+          try {
+            const errorText = await response.text();
+            if (errorText) errorDetail = `: ${errorText.slice(0, 500)}`;
+          } catch {}
+          const error = new Error(`Backend HTTP ${response.status}${errorDetail}`);
           error.retryable = response.status >= 500 || response.status === 429;
           throw error;
         }

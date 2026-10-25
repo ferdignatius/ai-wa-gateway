@@ -1,9 +1,9 @@
 # AI WhatsApp Gateway
 
-Gateway WhatsApp transport-only untuk menghubungkan WhatsApp Web ke backend HTTP seperti n8n atau Hermes.
+Gateway WhatsApp transport-only untuk menghubungkan WhatsApp ke backend HTTP seperti n8n atau Hermes menggunakan `@whiskeysockets/baileys`.
 
 ```text
-WhatsApp → whatsapp-web.js gateway → BACKEND_URL → n8n/Hermes → WhatsApp reply
+WhatsApp → Baileys socket gateway → BACKEND_URL → n8n/Hermes → WhatsApp reply
 ```
 
 Gateway menangani routing, redaction, quoted context, duplicate message, mention, dan delay response. Gateway tidak menyimpan DB atau menjalankan logic AI.
@@ -12,7 +12,6 @@ Gateway menangani routing, redaction, quoted context, duplicate message, mention
 
 - Node.js 22+
 - pnpm 9+
-- Chromium untuk `whatsapp-web.js`
 - WhatsApp account untuk QR login
 
 ## Quick start lokal
@@ -38,7 +37,13 @@ set -a; source .env; set +a
 pnpm start
 ```
 
-Scan QR yang tampil di terminal. Session tersimpan di `.wwebjs_auth`, jadi QR tidak perlu dipindai setiap restart.
+Scan QR yang tampil di terminal. Session tersimpan di `.baileys_auth`, jadi QR tidak perlu dipindai setiap restart.
+
+Untuk development lokal dengan auto-reload (daemon):
+```bash
+pnpm run dev
+```
+*(Menggunakan `nodemon` khusus dev, tidak diinstall di dalam Docker image production).*
 
 ## Environment
 
@@ -194,19 +199,12 @@ docker compose up -d
 
 ## Security
 
-Jangan commit `.env`, `.wwebjs_auth`, atau `.wwebjs_cache`. Jangan masukkan token backend ke payload. Auth header belum dikonfigurasi, jadi pasang auth di reverse proxy atau tambahkan transport auth sebelum expose endpoint ke internet.
+Jangan commit `.env` atau `.baileys_auth`. Jangan masukkan token backend ke payload. Auth header belum dikonfigurasi, jadi pasang auth di reverse proxy atau tambahkan transport auth sebelum expose endpoint ke internet.
 
 ## Test
 
 ```bash
 pnpm test
-```
-
-Expected:
-
-```text
-18 passed
-0 failed
 ```
 
 ## Troubleshooting
@@ -222,7 +220,7 @@ Expected:
 
 QR muncul setiap restart
 
-- Pastikan volume `.wwebjs_auth` dipersist.
+- Pastikan volume `baileys-auth` atau folder `.baileys_auth` dipersist.
 - Jangan hapus folder atau Docker volume auth.
 
 Backend tidak membalas

@@ -1,0 +1,12 @@
+{
+  "watch": ["src"],
+  "ext": "js,json",
+  "ignore": [
+    ".baileys_auth/**",
+    ".wwebjs_auth/**",
+    ".wwebjs_cache/**",
+    "node_modules/**",
+    "test/**"
+  ],
+  "exec": "node --env-file=.env src/index.js"
+}
