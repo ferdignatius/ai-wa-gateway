@@ -36,11 +36,49 @@ Pindai QR di log container. Compose membangun image dari checkout dan menyimpan 
 
 Proses membaca `.env` jika tersedia. Variabel dari shell atau container tetap diutamakan. `GET /healthz` menunjukkan proses hidup. `GET /readyz` mengembalikan `503` sampai akun WhatsApp terhubung.
 
-## Integrasi HTTP
+## Inisialisasi backend
 
-Untuk **Hermes**, gunakan URL seperti `http://hermes:8642/v1/chat/completions`. Gateway mengirim model dan pesan dalam format OpenAI, menyertakan kutipan pada pesan user, dan memakai ID chat untuk header `X-Hermes-Session-Key` serta `X-Hermes-Session-Id`. Balasan dibaca dari `choices[0].message.content`.
+Pilih satu backend untuk gateway. Setelah mengubah `.env`, restart gateway agar konfigurasi baru dipakai. Di bawah ini contoh untuk Hermes Agent dan n8n yang sudah berjalan.
 
-Untuk **n8n**, set `HERMES_ENABLED=false`, arahkan `BACKEND_URL` ke Production URL node **Webhook** dengan metode `POST`, dan cocokkan bearer token. Node **Respond to Webhook** dapat mengembalikan `{"text":"Jawaban bot"}`. Respons kosong tidak menghasilkan balasan WA.
+### Hubungkan ke Hermes Agent
+
+Pastikan API server Hermes aktif (`API_SERVER_ENABLED=true`) dan gateway bisa menjangkau alamatnya. Set konfigurasi berikut di `.env` gateway:
+
+```dotenv
+HERMES_ENABLED=true
+HERMES_URL=http://host.docker.internal:8642/v1/chat/completions
+HERMES_TOKEN=isi-dengan-API_SERVER_KEY-dari-Hermes
+HERMES_MODEL=hermes
+```
+
+Jika Hermes berjalan pada container lain di Docker network yang sama, ganti `host.docker.internal` dengan nama service/container Hermes, misalnya `http://hermes:8642/v1/chat/completions`. Jika Hermes berjalan langsung di host, `host.docker.internal` biasanya sesuai untuk Docker Desktop. Pada Docker Engine Linux, tambahkan pemetaan `host.docker.internal:host-gateway` ke service `gateway` pada `docker-compose.yml` jika nama tersebut belum bisa di-resolve.
+
+Hermes secara default hanya bind ke `127.0.0.1`. Agar container gateway dapat mengakses API server Hermes di host atau container lain, atur `API_SERVER_HOST=0.0.0.0` pada Hermes dan batasi akses port 8642 ke jaringan tepercaya. Tetap gunakan `API_SERVER_KEY` yang kuat; API server Hermes memberi akses ke tool agent.
+
+### Hubungkan ke n8n
+
+Buat workflow n8n yang dimulai dengan node **Webhook** metode `POST`, lalu tambahkan pemrosesan pesan dan node **Respond to Webhook**. Aktifkan/publish workflow dan gunakan **Production URL** dari node Webhook. Respons node harus berupa JSON dengan field `text`, contohnya `{"text":"Halo dari n8n"}`. Respons kosong atau tanpa `text` tidak mengirim balasan WhatsApp.
+
+Set konfigurasi berikut di `.env` gateway:
+
+```dotenv
+HERMES_ENABLED=false
+BACKEND_URL=https://n8n.example.com/webhook/whatsapp
+BACKEND_TOKEN=token-yang-sama-dengan-autentikasi-webhook
+```
+
+Jika Webhook n8n tidak memakai autentikasi bearer, biarkan `BACKEND_TOKEN` kosong. Jika n8n berjalan pada container di Docker network yang sama, gunakan URL internal service, misalnya `http://n8n:5678/webhook/whatsapp`. Untuk n8n di host, gunakan `http://host.docker.internal:5678/webhook/whatsapp`. Saat backend berada di jaringan privat, set `ALLOW_PRIVATE_BACKEND=true` hanya jika memang diperlukan.
+
+Simpan konfigurasi lalu jalankan atau restart gateway:
+
+```sh
+docker compose up --build -d
+docker compose logs -f gateway
+```
+
+Periksa `http://localhost:3001/healthz` untuk status proses dan `/readyz` untuk status koneksi WhatsApp. Gateway memberi POST ke backend saat menerima pesan yang lolos aturan akses; uji dengan nomor allowlist atau mention grup setelah WhatsApp tertaut.
+
+Gateway mempertahankan kontrak payload untuk kedua backend. Hermes menerima format OpenAI di `/v1/chat/completions`, menyertakan kutipan pada pesan user, dan memakai ID chat untuk header `X-Hermes-Session-Key` serta `X-Hermes-Session-Id`. Balasan dibaca dari `choices[0].message.content`. n8n menerima objek JSON di bawah dan membalas melalui field `text`.
 
 ```json
 {
