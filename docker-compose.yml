@@ -1,6 +1,7 @@
 services:
   gateway:
-    image: ferdignatius/ai-wa-gateway:latest
+    build: .
+    image: ai-wa-gateway:go
     restart: unless-stopped
     ports:
       - "${PORT:-3001}:${PORT:-3001}"
@@ -9,14 +10,17 @@ services:
       HERMES_ENABLED: ${HERMES_ENABLED:-true}
       HERMES_URL: ${HERMES_URL:-}
       HERMES_TOKEN: ${HERMES_TOKEN:-}
+      HERMES_MODEL: ${HERMES_MODEL:-hermes}
+      HERMES_SYSTEM_PROMPT: ${HERMES_SYSTEM_PROMPT:-}
       BACKEND_URL: ${BACKEND_URL:-}
       BACKEND_TOKEN: ${BACKEND_TOKEN:-}
       RATE_LIMIT: ${RATE_LIMIT:-100}
+      WHATSAPP_ALLOWED_USERS: "${WHATSAPP_ALLOWED_USERS:-}"
       PORT: ${PORT:-3001}
       ALLOW_PRIVATE_BACKEND: ${ALLOW_PRIVATE_BACKEND:-false}
       DISCONNECT_EXIT_MS: ${DISCONNECT_EXIT_MS:-60000}
     volumes:
-      - baileys-auth:/app/.baileys_auth
+      - whatsmeow-auth:/app/.whatsmeow_auth
     deploy:
       resources:
         limits:
@@ -25,7 +29,7 @@ services:
         reservations:
           memory: 64M
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "/app/gateway", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -37,4 +41,4 @@ services:
         max-file: "5"
 
 volumes:
-  baileys-auth:
+  whatsmeow-auth:

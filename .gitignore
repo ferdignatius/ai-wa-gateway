@@ -1,4 +1,9 @@
 .baileys_auth/
+.whatsmeow_auth/
+/gateway
+/gateway.exe
+/ai-wa-gateway
+/ai-wa-gateway.exe
 .wwebjs_auth/
 .wwebjs_cache/
 node_modules/

@@ -1,10 +1,7 @@
-node_modules
-.baileys_auth
-.wwebjs_auth
-.wwebjs_cache
-.git
-.gitignore
-.env
-.env.*
-!*.example
-test
+**
+!Dockerfile
+!go.mod
+!go.sum
+!src/
+!src/*.go
+src/*_test.go

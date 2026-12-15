@@ -1,23 +1,18 @@
-FROM node:22-bookworm-slim
+FROM golang:1.26.12-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY src/ ./src/
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gateway ./src \
+    && mkdir -p /out/.whatsmeow_auth \
+    && chmod 0700 /out/.whatsmeow_auth
 
-ENV NODE_ENV=production
+FROM scratch
 WORKDIR /app
-
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN corepack enable && pnpm install --frozen-lockfile --prod
-
-COPY src ./src
-
-RUN useradd --create-home --uid 10001 appuser \
-  && mkdir -p /app/.baileys_auth \
-  && chown -R appuser:appuser /app
-
-USER appuser
-
-VOLUME ["/app/.baileys_auth"]
-
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build --chown=10001:10001 /out/ /app/
+USER 10001:10001
+VOLUME ["/app/.whatsmeow_auth"]
 EXPOSE 3001
-
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD ["node", "-e", "fetch('http://127.0.0.1:3001/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
-
-CMD ["node", "src/index.js"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD ["/app/gateway", "healthcheck"]
+ENTRYPOINT ["/app/gateway"]

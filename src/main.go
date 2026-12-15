@@ -1,0 +1,320 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+	_ "time/tzdata"
+
+	"github.com/joho/godotenv"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types/events"
+	_ "modernc.org/sqlite"
+	"rsc.io/qr"
+)
+
+const version = "2.0.0"
+
+type config struct {
+	endpoint, token, model, prompt, host, port, authDir string
+	rate                                                int
+	disconnectTimeout                                   time.Duration
+	allowedUsers                                        map[string]struct{}
+}
+
+func envOr(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func readConfig() (config, error) {
+	cfg := config{endpoint: os.Getenv("BACKEND_URL"), token: os.Getenv("BACKEND_TOKEN"),
+		model: envOr("HERMES_MODEL", "hermes"), prompt: os.Getenv("HERMES_SYSTEM_PROMPT"),
+		host: envOr("HOST", "0.0.0.0"), port: envOr("PORT", "3001"),
+		authDir: envOr("WHATSMEOW_AUTH_DIR", ".whatsmeow_auth"), rate: 100, disconnectTimeout: time.Minute}
+	allowedUsers, err := parseAllowedUsers(os.Getenv("WHATSAPP_ALLOWED_USERS"))
+	if err != nil {
+		return cfg, err
+	}
+	cfg.allowedUsers = allowedUsers
+	if os.Getenv("HERMES_ENABLED") != "false" {
+		cfg.endpoint = envOr("HERMES_URL", cfg.endpoint)
+		cfg.token = envOr("HERMES_TOKEN", cfg.token)
+	}
+	if cfg.endpoint == "" || cfg.token == "" {
+		return cfg, errors.New("backend URL and token are required")
+	}
+	if err := validateBackendURL(cfg.endpoint, os.Getenv("ALLOW_PRIVATE_BACKEND") == "true"); err != nil {
+		return cfg, err
+	}
+	if rate, err := strconv.Atoi(os.Getenv("RATE_LIMIT")); err == nil && rate >= 0 {
+		cfg.rate = rate
+	}
+	if delay, err := time.ParseDuration(envOr("DISCONNECT_EXIT_MS", "60000") + "ms"); err == nil && delay > 0 {
+		cfg.disconnectTimeout = delay
+	}
+	if port, err := strconv.Atoi(cfg.port); err != nil || port < 1 || port > 65535 {
+		return cfg, errors.New("PORT must be between 1 and 65535")
+	}
+	return cfg, nil
+}
+
+func validateBackendURL(raw string, allowPrivate bool) error {
+	endpoint, err := url.Parse(raw)
+	if err != nil || endpoint.Hostname() == "" || endpoint.User != nil ||
+		(endpoint.Scheme != "http" && endpoint.Scheme != "https") {
+		return errors.New("backend URL must be an HTTP(S) URL without credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(endpoint.Hostname(), "."))
+	ip, _ := netip.ParseAddr(host)
+	ip = ip.Unmap()
+	if !allowPrivate && (host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsLinkLocalUnicast()) {
+		return errors.New("private backend host requires ALLOW_PRIVATE_BACKEND=true")
+	}
+	return nil
+}
+
+func openDeviceStore(ctx context.Context, dir string) (*sqlstore.Container, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	abs, err := filepath.Abs(filepath.Join(dir, "session.db"))
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(abs, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err = file.Close(); err != nil {
+		return nil, err
+	}
+	path := filepath.ToSlash(abs)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	dsn := url.URL{Scheme: "file", Path: path,
+		RawQuery: "_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"}
+	return sqlstore.New(ctx, "sqlite", dsn.String(), nil)
+}
+
+func healthHandler(ready, stopping *atomic.Bool, pending *atomic.Int32) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" && r.URL.Path != "/readyz" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		isStopping := stopping.Load()
+		isReady := ready.Load() && !isStopping
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/readyz" && !isReady {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(struct {
+			Ready    bool   `json:"ready"`
+			Stopping bool   `json:"stopping"`
+			Pending  int32  `json:"pending"`
+			Version  string `json:"version"`
+		}{isReady, isStopping, pending.Load(), version})
+	})
+}
+
+func showQR(code string) error {
+	matrix, err := qr.Encode(code, qr.M)
+	if err != nil {
+		return err
+	}
+	var display strings.Builder
+	for y := -4; y < matrix.Size+4; y += 2 {
+		display.WriteString("\x1b[30;47m")
+		for x := -4; x < matrix.Size+4; x++ {
+			switch upper, lower := matrix.Black(x, y), matrix.Black(x, y+1); {
+			case upper && lower:
+				display.WriteRune('█')
+			case upper:
+				display.WriteRune('▀')
+			case lower:
+				display.WriteRune('▄')
+			default:
+				display.WriteByte(' ')
+			}
+		}
+		display.WriteString("\x1b[0m\n")
+	}
+	_, err = fmt.Fprint(os.Stdout, display.String())
+	return err
+}
+
+func run(ctx context.Context, cfg config) error {
+	logEvent("gateway_starting")
+	store, err := openDeviceStore(ctx, cfg.authDir)
+	if err != nil {
+		return fmt.Errorf("WhatsApp store: %w", err)
+	}
+	defer store.Close()
+	device, err := store.GetFirstDevice(ctx)
+	if err != nil {
+		return err
+	}
+	client := whatsmeow.NewClient(device, nil)
+	client.InitialAutoReconnect = device.ID != nil
+	backend := newBackend(cfg.endpoint, cfg.token, cfg.model, cfg.prompt, 30*time.Second)
+	transport := backendTransport(os.Getenv("ALLOW_PRIVATE_BACKEND") == "true")
+	defer transport.CloseIdleConnections()
+	backend.client.Transport = transport
+	gateway := newGateway(client, backend, cfg.rate)
+	gateway.allowedUsers = cfg.allowedUsers
+	var ready, stopping atomic.Bool
+	workerCtx, cancelWorkers := context.WithCancel(context.WithoutCancel(ctx))
+	defer func() {
+		stopping.Store(true)
+		logEvent("gateway_shutdown_started", "pending", gateway.pending.Load())
+		if ctx.Err() != nil {
+			deadline := time.Now().Add(3 * time.Second)
+			for gateway.pending.Load() > 0 && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		cancelWorkers()
+		client.Disconnect()
+		gateway.workers.Wait()
+		logEvent("gateway_shutdown_completed")
+	}()
+	gateway.startWorkers(workerCtx)
+
+	life := make(chan string, 16)
+	handlerID := client.AddEventHandler(func(event any) {
+		switch value := event.(type) {
+		case *events.Message:
+			if ready.Load() && !stopping.Load() && ctx.Err() == nil && isLiveMessage(value) {
+				gateway.enqueue(value)
+			}
+			return
+		case *events.Connected:
+			ready.Store(true)
+			logEvent("gateway_ready")
+		case *events.Disconnected, *events.KeepAliveTimeout:
+			ready.Store(false)
+			logEvent("gateway_disconnected")
+		case *events.KeepAliveRestored:
+			ready.Store(client.IsLoggedIn())
+		case *events.LoggedOut, *events.StreamReplaced, *events.ClientOutdated, *events.ConnectFailure:
+			ready.Store(false)
+			select {
+			case life <- "terminal":
+			case <-ctx.Done():
+			}
+		}
+	})
+	defer client.RemoveEventHandler(handlerID)
+
+	listener, err := net.Listen("tcp", net.JoinHostPort(cfg.host, cfg.port))
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Handler: healthHandler(&ready, &stopping, &gateway.pending), ReadHeaderTimeout: 5 * time.Second}
+	serverError := make(chan error, 1)
+	go func() { serverError <- server.Serve(listener) }()
+	defer server.Close()
+	logEvent("health_server_ready", "port", cfg.port)
+
+	var qrUpdates <-chan whatsmeow.QRChannelItem
+	if device.ID == nil {
+		qrUpdates, err = client.GetQRChannel(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if err := client.ConnectContext(ctx); err != nil {
+		return errors.New("WhatsApp initial connection failed")
+	}
+	var offlineSince time.Time
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			stopping.Store(true)
+			return nil
+		case err := <-serverError:
+			return err
+		case <-life:
+			return errors.New("WhatsApp session ended or client was rejected; check the linked device")
+		case update, open := <-qrUpdates:
+			if !open {
+				qrUpdates = nil
+			} else if update.Event == whatsmeow.QRChannelEventCode {
+				logEvent("gateway_pairing_qr")
+				if err := showQR(update.Code); err != nil {
+					return errors.New("could not display pairing QR")
+				}
+			} else if update.Event != "success" {
+				return fmt.Errorf("WhatsApp pairing status: %s", update.Event)
+			}
+		case now := <-tick.C:
+			if ready.Load() || qrUpdates != nil {
+				offlineSince = time.Time{}
+			} else if offlineSince.IsZero() {
+				offlineSince = now
+			} else if now.Sub(offlineSince) >= cfg.disconnectTimeout {
+				logEvent("gateway_disconnect_restart_requested", "delay_ms", cfg.disconnectTimeout.Milliseconds())
+				return errors.New("WhatsApp disconnected beyond restart deadline")
+			}
+		}
+	}
+}
+
+func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
+			if len(groups) == 0 && attr.Key == slog.TimeKey {
+				attr.Key = "timestamp"
+			}
+			return attr
+		},
+	})))
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		client := &http.Client{Timeout: 3 * time.Second}
+		res, err := client.Get("http://127.0.0.1:" + envOr("PORT", "3001") + "/healthz")
+		if err != nil {
+			os.Exit(1)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		return
+	}
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logEvent("gateway_start_failed", "error", "invalid .env file")
+		os.Exit(1)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cfg, err := readConfig()
+	if err == nil {
+		err = run(ctx, cfg)
+	}
+	if err != nil {
+		logEvent("gateway_runtime_failed", "error", err.Error())
+		os.Exit(1)
+	}
+}

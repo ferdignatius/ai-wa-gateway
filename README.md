@@ -1,230 +1,101 @@
 # AI WhatsApp Gateway
 
-Gateway WhatsApp transport-only untuk menghubungkan WhatsApp ke backend HTTP seperti n8n atau Hermes menggunakan `@whiskeysockets/baileys`.
+Gateway satu akun yang meneruskan pesan WhatsApp ke Hermes Agent, n8n, atau backend HTTP lain. Runtime memakai Go dan Whatsmeow. SQLite dipakai untuk data sesi dan perangkat yang dikelola Whatsmeow.
 
 ```text
-WhatsApp → Baileys socket gateway → BACKEND_URL → n8n/Hermes → WhatsApp reply
+WhatsApp ↔ Whatsmeow / Go → Hermes atau webhook n8n
 ```
 
-Gateway menangani routing, redaction, quoted context, duplicate message, mention, dan delay response. Gateway tidak menyimpan DB atau menjalankan logic AI.
+## Mulai
 
-## Requirements
+Salin `.env.example` menjadi `.env` dan isi URL serta token backend. Isi `WHATSAPP_ALLOWED_USERS` dengan nomor internasional yang boleh DM bot, dipisah koma. Untuk Go lokal, gunakan Go 1.26.12 atau versi yang lebih baru. Jalankan `go run ./src` dari root repo, lalu pindai QR di terminal melalui **Perangkat tertaut** di WhatsApp.
 
-- Node.js 22+
-- pnpm 9+
-- WhatsApp account untuk QR login
+Jalankan gateway lewat Docker Compose.
 
-## Quick start lokal
-
-```bash
-pnpm install
-copy .env.example .env
+```sh
+docker compose up --build -d
+docker compose logs -f gateway
 ```
 
-PowerShell:
+Pindai QR di log container. Compose membangun image dari checkout dan menyimpan sesi di volume `whatsmeow-auth`. Pada host Linux, ganti `host.docker.internal` dengan nama service Docker atau alamat backend yang dapat dicapai dari container. Untuk run tanpa Compose, build image dengan `docker build -t ai-wa-gateway:go .` dan mount volume ke `/app/.whatsmeow_auth`.
 
-```powershell
-Copy-Item .env.example .env
-$env:HERMES_URL="http://localhost:8642/v1/chat/completions"
-pnpm start
-```
+## Konfigurasi
 
-Linux/macOS:
+| Variabel | Kegunaan |
+| --- | --- |
+| `HERMES_ENABLED` | Default `true`. Ketika `false`, gateway memakai `BACKEND_URL` dan `BACKEND_TOKEN` |
+| `HERMES_URL`, `HERMES_TOKEN` | Endpoint dan bearer token Hermes. Ketika kosong, masing-masing memakai nilai `BACKEND_URL` atau `BACKEND_TOKEN` |
+| `BACKEND_URL`, `BACKEND_TOKEN` | Endpoint POST dan bearer token untuk n8n atau webhook HTTP |
+| `HERMES_MODEL`, `HERMES_SYSTEM_PROMPT` | Model default `hermes` dan system prompt opsional untuk format chat completions |
+| `ALLOW_PRIVATE_BACKEND` | Default `false`. Set `true` jika backend memang ada di localhost atau jaringan privat |
+| `HOST`, `PORT` | Bind health server. Default `0.0.0.0:3001`. Di Compose, `PORT` juga diteruskan ke host |
+| `RATE_LIMIT` | Maksimum pesan per jam per pengirim. Default `100`. Nilai `0` menonaktifkan batas ini |
+| `WHATSAPP_ALLOWED_USERS` | Nomor internasional yang boleh DM bot, dipisahkan dengan koma dan boleh diawali `+`. Default kosong menolak semua DM. Mode grup tetap memakai aturan mention |
+| `DISCONNECT_EXIT_MS` | Batas waktu koneksi putus sebelum proses exit agar orchestrator dapat restart. Default `60000` |
+| `WHATSMEOW_AUTH_DIR` | Lokasi sesi lokal. Default `.whatsmeow_auth`. Compose memakai lokasi default di `/app` |
 
-```bash
-cp .env.example .env
-set -a; source .env; set +a
-pnpm start
-```
+Proses membaca `.env` jika tersedia. Variabel dari shell atau container tetap diutamakan. `GET /healthz` menunjukkan proses hidup. `GET /readyz` mengembalikan `503` sampai akun WhatsApp terhubung.
 
-Scan QR yang tampil di terminal. Session tersimpan di `.baileys_auth`, jadi QR tidak perlu dipindai setiap restart.
+## Integrasi HTTP
 
-Untuk development lokal dengan auto-reload (daemon):
-```bash
-pnpm run dev
-```
-*(Menggunakan `nodemon` khusus dev, tidak diinstall di dalam Docker image production).*
+Untuk **Hermes**, gunakan URL seperti `http://hermes:8642/v1/chat/completions`. Gateway mengirim model dan pesan dalam format OpenAI, menyertakan kutipan pada pesan user, dan memakai ID chat untuk header `X-Hermes-Session-Key` serta `X-Hermes-Session-Id`. Balasan dibaca dari `choices[0].message.content`.
 
-## Environment
-
-`.env.example`:
-
-```env
-HERMES_ENABLED=true
-HERMES_URL=http://host.docker.internal:8642/v1/chat/completions
-HERMES_TOKEN=
-RATE_LIMIT=100
-ALLOW_PRIVATE_BACKEND=true
-```
-
-Hermes aktif secara default. Saat aktif, `HERMES_URL` dan `HERMES_TOKEN` wajib diisi. Gateway tidak diam-diam mengirim data ke backend generic.
-Untuk mematikan Hermes dan memakai n8n atau backend lain, set `HERMES_ENABLED=false`.
-
-`BACKEND_URL` adalah endpoint HTTP backend, bukan URL WhatsApp. Gateway mengirim `POST` JSON ke endpoint ini.
-Private backend host ditolak secara default. Set `ALLOW_PRIVATE_BACKEND=true` untuk Docker, intranet, atau localhost backend.
-
-Health: `GET /healthz` untuk liveness, `GET /readyz` untuk readiness pada port `3001` default (tanpa auth untuk Docker/K8s). Override dengan `PORT`.
-Rate Limit: Maksimum pesan per jam per sender via `RATE_LIMIT` (default: 100, set `0` untuk nonaktifkan limit).
-Jika WhatsApp disconnected lebih dari 60 detik, proses exit dengan code 1 agar orchestrator restart. Override dengan `DISCONNECT_EXIT_MS`.
-
-## Backend contract
-
-Request:
+Untuk **n8n**, set `HERMES_ENABLED=false`, arahkan `BACKEND_URL` ke Production URL node **Webhook** dengan metode `POST`, dan cocokkan bearer token. Node **Respond to Webhook** dapat mengembalikan `{"text":"Jawaban bot"}`. Respons kosong tidak menghasilkan balasan WA.
 
 ```json
 {
   "chat_type": "dm",
-  "chat_id": "628xxx@c.us",
-  "sender_id": "628xxx@c.us",
-  "message_id": "true_xxx",
-  "text": "Hello",
+  "chat_id": "628123456789@s.whatsapp.net",
+  "sender_id": "628123456789@c.us",
+  "message_id": "message-id",
+  "text": "Halo",
   "is_bot_mentioned": true,
-  "mentioned_bot_ids": ["bot-id"],
+  "mentioned_bot_ids": [],
   "reply": null,
   "response_mentions": []
 }
 ```
 
-Response sukses:
+Field `reply` berisi `message_id`, `sender_id`, dan `text` jika ada kutipan. ID chat mempertahankan alamat transport. Field sender dan mention memakai format kompatibilitas `@c.us` untuk nomor terverifikasi dan mempertahankan `@lid` jika nomor belum diketahui. DM hanya diproses jika nomor pengirim terverifikasi dan masuk allowlist. Di grup, anggota tetap bisa memicu bot lewat mention. Keluaran grup membawa maksimal tiga mention. Pesan sendiri, tag-all, media tanpa caption, dan duplikat diabaikan.
 
-```json
-{ "text": "Jawaban bot" }
+## Migrasi dari Node.js
+
+1. Cadangkan konfigurasi dan volume Baileys. Hentikan proses lama sebelum menjalankan Go untuk akun yang sama.
+2. Pertahankan konfigurasi backend yang ada. Jalankan image Go atau `go run ./src` dari root repo, lalu pindai QR baru sekali. Sesi Baileys tidak dapat diimpor.
+3. Pastikan `/readyz` memberi `200`, lalu uji DM dan mention grup ke backend uji. Restart gateway dengan volume yang sama dan pastikan sesi kembali tanpa scan.
+4. Untuk rollback, hentikan Go dan mulai versi Node.js dari commit `e06e548` menggunakan volume Baileys lama. Pairing ulang versi Node mungkin diperlukan jika WhatsApp sudah mencabut perangkat lama.
+
+### Perubahan perilaku
+
+- Runtime Node.js dan opsi `BAILEYS_LOG_LEVEL` digantikan oleh Go dan log keputusan terstruktur. Log tidak menyertakan teks pesan, bearer token, atau body error backend.
+- Backend HTTP harus menerima request langsung. Redirect ditolak agar bearer token tidak diteruskan. Saat akses privat dimatikan, hostname yang meresolusi ke alamat privat juga ditolak. Nama service Docker internal memerlukan `ALLOW_PRIVATE_BACKEND=true`.
+- Gateway hanya mencoba ulang jika koneksi backend belum terbentuk. HTTP `429`, `5xx`, dan gangguan dengan status pengiriman yang belum diketahui tidak memicu retry otomatis. Fallback WhatsApp tanpa metadata mention hanya dilakukan bila server mengembalikan penolakan eksplisit.
+- Sinkronisasi riwayat biasa, edit, dan broadcast diabaikan. Pesan yang ditandai Whatsmeow sebagai hasil pemulihan tetap melalui aturan akses, mention, dan dedup biasa.
+- Antrean dan dedup pesan berada di memori. Gateway mencatat pesan yang ditolak saat antrean penuh. Restart dapat menghilangkan pesan yang masih antre dan menghapus catatan dedup.
+
+Simpan `.env` dan direktori sesi di lokasi privat. Redaksi dan filter permintaan akses privat adalah lapisan tambahan. Izin tool serta data yang bisa dibaca agent tetap dikontrol di Hermes atau n8n.
+
+## Verifikasi
+
+```sh
+go test ./...
+go vet ./...
+docker compose config --quiet
+docker compose build
 ```
 
-Response kosong membuat gateway tidak mengirim balasan. HTTP error diteruskan ke error handler dan tidak dikirim sebagai pesan WhatsApp.
+Tes Go memakai backend HTTP stub dan SQLite sementara. Uji akun WhatsApp tertaut dan smoke test Hermes atau n8n aktual tetap membutuhkan instance uji beserta kredensialnya.
 
-## n8n
+### Benchmark sintetis
 
-1. Buat workflow baru.
-2. Tambah node **Webhook**.
-3. Method: `POST`.
-4. Copy Production URL ke `.env`:
+Baseline Node dari `e06e548` dan port Go diuji di host Windows yang sama. Tiap versi menjalankan tiga putaran berisi 15.000 pesan sintetis dengan campuran DM dan mention grup, redaksi dan kutipan, dedup, serta POST ke stub HTTP lokal yang sama. Angka berikut adalah median per putaran.
 
-```env
-BACKEND_URL=https://n8n.example.com/webhook/whatsapp-gateway
-```
+| Metrik | Node | Go |
+| --- | ---: | ---: |
+| Waktu CPU proses | 17,84 detik | 3,05 detik |
+| Peak working set proses | 271,1 MiB | 24,1 MiB |
+| Waktu total | 19,69 detik | 4,29 detik |
 
-5. Tambah node AI atau business logic.
-6. Tambah **Respond to Webhook**.
-7. Return JSON:
+Dalam uji Go terpisah dengan 180.000 pesan, heap setelah GC berada di 3,58–3,76 MiB dan jumlah goroutine tetap 4 pada enam titik pengukuran. Benchmark hanya mencakup jalur pemrosesan pesan dan HTTP. Angka tersebut belum membuktikan penggunaan resource atau stabilitas jangka panjang dengan socket WhatsApp tertaut.
 
-```json
-{ "text": "={{$json.output}}" }
-```
-
-Sesuaikan `output` dengan field hasil node AI.
-
-## Hermes
-
-Hermes menggunakan endpoint OpenAI-compatible `/v1/chat/completions` via `api_server` (default port 8642).
-
-Gateway secara otomatis mendeteksi format `/v1/chat/completions` dan menyusun body `{"model": "...", "messages": [...]}` serta menambahkan header session scoping WhatsApp:
-- `Authorization: Bearer <API_SERVER_KEY>`
-- `X-Hermes-Session-Key: <chat_id>`
-- `X-Hermes-Session-Id: <chat_id>`
-
-Contoh konfigurasi di `.env`:
-
-```env
-HERMES_ENABLED=true
-HERMES_URL=http://<host-hermes>:8642/v1/chat/completions
-HERMES_TOKEN=<API_SERVER_KEY>
-ALLOW_PRIVATE_BACKEND=true
-```
-
-Jika gateway dan Hermes sama-sama Docker Compose service:
-
-```env
-HERMES_URL=http://hermes:8642/v1/chat/completions
-```
-
-Jika Hermes berjalan di host atau node Tailscale:
-
-```env
-HERMES_URL=http://100.69.97.123:8642/v1/chat/completions
-```
-
-## Docker
-
-Pull:
-
-```bash
-docker pull ferdignatius/ai-wa-gateway:latest
-```
-
-Run:
-
-```bash
-docker run -it --init \
-  --shm-size=256m \
-  --env-file .env \
-  -v wa-gateway-auth:/app/.wwebjs_auth \
-  -v wa-gateway-cache:/app/.wwebjs_cache \
-  ferdignatius/ai-wa-gateway:latest
-```
-
-Build lokal:
-
-```bash
-docker build -t ferdignatius/ai-wa-gateway:latest .
-```
-
-Scan QR dari terminal container. Volume auth menjaga session WhatsApp.
-
-## Docker Compose
-
-Requirements: Docker Desktop with Compose v2.
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Set `HERMES_TOKEN` in `.env`, then start both services:
-
-```bash
-docker compose up -d
-
-- DM: semua pesan teks diproses.
-- Self-message dari bot diabaikan otomatis.
-- Group: hanya pesan dengan `mentionedJid` bot diproses.
-- Group tanpa mention atau mention bot lain: diabaikan.
-- Duplicate `messageId`: ditolak.
-- Quoted context: dibaca maksimal 4.000 karakter.
-- Media tanpa caption: diabaikan.
-- Caption media: diproses.
-- Response group mention semua user yang men-tag bot.
-- Typing delay random 1-2 detik.
-- Data sensitif disensor sebelum dikirim ke backend.
-- Request akses filesystem, DB, credential, environment, atau private data ditolak.
-
-## Security
-
-Jangan commit `.env` atau `.baileys_auth`. Jangan masukkan token backend ke payload. Auth header belum dikonfigurasi, jadi pasang auth di reverse proxy atau tambahkan transport auth sebelum expose endpoint ke internet.
-
-## Test
-
-```bash
-pnpm test
-```
-
-## Troubleshooting
-
-`Missing BACKEND_URL`
-
-- Copy `.env.example` menjadi `.env`.
-- Pastikan environment variable tersedia di shell atau Docker.
-
-`Missing BACKEND_TOKEN`
-
-- Pastikan `BACKEND_TOKEN` tersedia di `.env` atau environment container.
-
-QR muncul setiap restart
-
-- Pastikan volume `baileys-auth` atau folder `.baileys_auth` dipersist.
-- Jangan hapus folder atau Docker volume auth.
-
-Backend tidak membalas
-
-- Pastikan endpoint menerima `POST` JSON.
-- Pastikan response punya field string `text` (n8n/generic) atau `choices[0].message.content` (Hermes/OpenAI).
-- Test URL dari environment gateway, bukan hanya dari host.
+Image yang dilaporkan Docker turun dari **140,8 MB** menjadi **7,3 MB**. Dalam smoke test dengan sesi kosong, kedua container menampilkan QR, merespons `/healthz` dengan `200`, dan merespons `/readyz` dengan `503`. Median penggunaan memori dalam tiga sampel Docker adalah **55,5 MiB** untuk Node dan **8,4 MiB** untuk Go. Ini mengukur kondisi menunggu pairing.
