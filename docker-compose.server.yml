@@ -27,7 +27,7 @@ services:
         max-file: "5"
 
 networks:
-  ai-wa-backend-tier:
+  wa-backend-tier:
     external: true
     name: wa-backend-tier
 

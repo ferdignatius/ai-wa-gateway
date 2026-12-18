@@ -19,7 +19,7 @@ docker compose logs -f gateway
 
 Pindai QR di log container. Compose membangun image dari checkout dan menyimpan sesi di volume `whatsmeow-auth`. Pada host Linux, ganti `host.docker.internal` dengan nama service Docker atau alamat backend yang dapat dicapai dari container. Untuk run tanpa Compose, build image dengan `docker build -t ai-wa-gateway:go .` dan mount volume ke `/app/.whatsmeow_auth`.
 
-Untuk deploy pada server yang sudah memakai Cloudflare Tunnel/Nginx Proxy Manager dan Hermes, ikuti [panduan deployment single-node](docs/deployment.md). Panduan tersebut memakai image Docker Hub versi `2.0.0`, network backend privat, dan tidak mem-publish port gateway ke internet.
+Untuk deploy pada server yang sudah memakai Cloudflare Tunnel/Nginx Proxy Manager dan Hermes, ikuti [panduan deployment single-node](docs/deployment.md). Panduan tersebut memakai image Go `ferdignatius/ai-wa-gateway:latest`, network backend privat, dan healthcheck internal.
 
 ## Konfigurasi
 

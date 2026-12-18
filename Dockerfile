@@ -13,6 +13,6 @@ COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 COPY --from=build --chown=10001:10001 /out/ /app/
 USER 10001:10001
 VOLUME ["/app/.whatsmeow_auth"]
-EXPOSE 3001
+EXPOSE 13001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD ["/app/gateway", "healthcheck"]
 ENTRYPOINT ["/app/gateway"]

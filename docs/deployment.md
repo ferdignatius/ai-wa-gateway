@@ -73,7 +73,7 @@ Jangan commit atau bagikan `.env`. `ALLOW_PRIVATE_BACKEND=true` diperlukan karen
 
 ## 3. Pull dan jalankan image
 
-File [docker-compose.server.yml](../docker-compose.server.yml) memakai image `ferdignatius/ai-wa-gateway:latest`, volume persisten, dan healthcheck internal.
+File [docker-compose.server.yml](../docker-compose.server.yml) memakai image Go `ferdignatius/ai-wa-gateway:latest`, volume persisten, dan healthcheck internal.
 
 Gateway tidak mem-publish port healthcheck ke host. `PORT=13001` hanya dipakai di dalam container untuk healthcheck.
 
@@ -110,7 +110,7 @@ docker run --rm -v wa-gateway-whatsmeow-auth:/data -v "$PWD/backups:/backup" alp
 docker compose --env-file .env -f docker-compose.server.yml up -d
 ```
 
-Jangan aktifkan pembaruan Watchtower otomatis untuk gateway. Gunakan tag versi tertentu, backup session, lalu deploy versi yang dipilih secara manual. Untuk rollback ke versi Go sebelumnya, ubah tag image ke versi tersebut dan jangan jalankan dua replika bersamaan. Session Baileys versi Node tidak dapat dipakai sebagai rollback session Whatsmeow; perpindahan kembali ke Node memerlukan session lamanya dan mungkin pairing ulang.
+Backup session sebelum menarik pembaruan `latest` dan deploy image secara manual. Untuk rollback ke versi Go sebelumnya, ubah tag image ke versi tersebut dan jangan jalankan dua replika bersamaan. Session Baileys versi Node tidak dapat dipakai sebagai rollback session Whatsmeow; perpindahan kembali ke Node memerlukan session lamanya dan mungkin pairing ulang.
 
 ## Jika backend-nya n8n
 
