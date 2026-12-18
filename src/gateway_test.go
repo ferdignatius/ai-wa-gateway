@@ -212,6 +212,42 @@ func TestBackendDoesNotRetryHTTPFailure(t *testing.T) {
 	}
 }
 
+func TestBackendCircuitIgnoresRejectedRequests(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			requests := 0
+			backend := newBackend("https://example.invalid", "test-token", "hermes", "", time.Second)
+			backend.client.Transport = testTransportFunc(func(*http.Request) (*http.Response, error) {
+				requests++
+				return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+			})
+			for range 6 {
+				if _, err := backend.send(t.Context(), payload{}); err == nil {
+					t.Fatal("expected an HTTP error")
+				}
+			}
+			want := 6
+			if status >= 500 {
+				want = 5
+			}
+			if requests != want {
+				t.Fatalf("got %d requests, want %d", requests, want)
+			}
+		})
+	}
+}
+
+func TestBackendRejectsUnsupportedResponsesEndpoint(t *testing.T) {
+	for _, path := range []string{"/v1/responses", "/v1/responses/"} {
+		if err := validateBackendURL("https://example.invalid"+path, false); err == nil {
+			t.Fatalf("accepted unsupported endpoint %s", path)
+		}
+	}
+	if err := validateBackendURL("https://example.invalid/webhook?next=/v1/responses", false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type testTransportFunc func(*http.Request) (*http.Response, error)
 
 func (f testTransportFunc) RoundTrip(r *http.Request) (*http.Response, error) {

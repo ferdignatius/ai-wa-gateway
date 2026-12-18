@@ -3,6 +3,7 @@ services:
     build: .
     image: ai-wa-gateway:go
     restart: unless-stopped
+    stop_grace_period: 130s
     ports:
       - "${PORT:-3001}:${PORT:-3001}"
     environment:

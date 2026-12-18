@@ -165,8 +165,17 @@ type whatsappGateway struct {
 	allowedUsers map[string]struct{}
 	guard        admission
 	pending      atomic.Int32
-	queues       [4]chan *events.Message
+	queueDropped atomic.Uint64
+	queueMu      sync.Mutex
+	stopping     atomic.Bool
+	queues       [4]chan queuedMessage
 	workers      sync.WaitGroup
+}
+
+type queuedMessage struct {
+	info      types.MessageInfo
+	payload   payload
+	addresses map[string]string
 }
 
 func parseAllowedUsers(raw string) (map[string]struct{}, error) {
@@ -202,44 +211,68 @@ func newGateway(client *whatsmeow.Client, backend *httpBackend, rate int) *whats
 	g := &whatsappGateway{client: client, backend: backend, rate: rate,
 		guard: admission{seen: make(map[string]struct{}), senders: make(map[string]senderWindow)}}
 	for index := range g.queues {
-		g.queues[index] = make(chan *events.Message, 25)
+		g.queues[index] = make(chan queuedMessage, 25)
 	}
 	return g
 }
 
-func (g *whatsappGateway) startWorkers(ctx context.Context) {
+func (g *whatsappGateway) startWorkers(ctx context.Context) <-chan struct{} {
 	for _, queue := range g.queues {
 		g.workers.Go(func() {
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case event := <-queue:
-					if ctx.Err() == nil {
-						g.handle(ctx, event)
+				case job, open := <-queue:
+					if !open || ctx.Err() != nil {
+						return
+					}
+					if err := g.respond(ctx, job.info, job.payload, job.addresses); err != nil && ctx.Err() == nil {
+						logEvent("message_processing_failed", "error", err.Error(), "chat_type", job.payload.ChatType)
 					}
 					g.pending.Add(-1)
 				}
 			}
 		})
 	}
+	done := make(chan struct{})
+	go func() {
+		g.workers.Wait()
+		close(done)
+	}()
+	return done
 }
 
-func (g *whatsappGateway) enqueue(event *events.Message) {
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(event.Info.Chat.String()))
-	queue := g.queues[int(hash.Sum32()%uint32(len(g.queues)))]
-	if g.pending.Add(1) > 100 {
-		g.pending.Add(-1)
-		logEvent("message_dropped_queue_full")
+func (g *whatsappGateway) stopAccepting() {
+	g.queueMu.Lock()
+	defer g.queueMu.Unlock()
+	if g.stopping.Swap(true) {
 		return
 	}
-	select {
-	case queue <- event:
-	default:
-		g.pending.Add(-1)
-		logEvent("message_dropped_queue_full")
+	for _, queue := range g.queues {
+		close(queue)
 	}
+}
+
+func (g *whatsappGateway) queueMessage(ctx context.Context, msg incoming, job queuedMessage) string {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(msg.Chat))
+	queue := g.queues[int(hash.Sum32()%uint32(len(g.queues)))]
+	g.queueMu.Lock()
+	defer g.queueMu.Unlock()
+	if g.stopping.Load() || ctx.Err() != nil {
+		return "message_dropped_stopping"
+	}
+	if g.pending.Load() >= 100 || len(queue) == cap(queue) {
+		g.queueDropped.Add(1)
+		return "message_dropped_queue_full"
+	}
+	if rejected := g.guard.accept(msg, g.rate, time.Now(), true); rejected != "" {
+		return rejected
+	}
+	g.pending.Add(1)
+	queue <- job
+	return ""
 }
 
 func (g *whatsappGateway) resolvePhone(ctx context.Context, jid types.JID) types.JID {
@@ -252,18 +285,19 @@ func (g *whatsappGateway) resolvePhone(ctx context.Context, jid types.JID) types
 	return jid
 }
 
-func (g *whatsappGateway) handle(ctx context.Context, event *events.Message) {
+func (g *whatsappGateway) enqueue(ctx context.Context, event *events.Message) {
 	info := event.Info
 	sender := info.Sender.ToNonAD()
+	msg, valid := parseIncoming(event, sender.String())
+	if !valid {
+		return
+	}
 	if info.SenderAlt.Server == types.DefaultUserServer && sender.Server == types.HiddenUserServer {
 		sender = info.SenderAlt.ToNonAD()
 	} else {
 		sender = g.resolvePhone(ctx, sender)
 	}
-	msg, valid := parseIncoming(event, sender.String())
-	if !valid {
-		return
-	}
+	msg.Sender = sender.String()
 	if !g.allowsSender(msg) {
 		logEvent("message_dropped_dm_not_allowed")
 		return
@@ -287,17 +321,18 @@ func (g *whatsappGateway) handle(ctx context.Context, event *events.Message) {
 	botLID := g.client.Store.GetLID().ToNonAD().String()
 	bots := []string{botPN, botLID}
 	p, action := normalize(msg, bots)
-	if rejected := g.guard.accept(msg, g.rate, time.Now(), action != "ignored_group_no_mention"); rejected != "" {
-		logEvent(rejected)
-		return
-	}
 	if action == "ignored_group_no_mention" {
 		return
 	}
-	logEvent(action, "chat_type", p.ChatType, "message_id", p.MessageID)
 	if action != "processed_dm" && action != "processed_group_mention" {
+		logEvent(action, "chat_type", p.ChatType, "message_id", p.MessageID)
 		return
 	}
+	if rejected := g.queueMessage(ctx, msg, queuedMessage{info: info, payload: p, addresses: addresses}); rejected != "" {
+		logEvent(rejected)
+		return
+	}
+	logEvent(action, "chat_type", p.ChatType, "message_id", p.MessageID)
 	if msg.Text != redact(msg.Text) || (msg.Quote != nil && msg.Quote.Text != redact(msg.Quote.Text)) {
 		logEvent("redacted_sensitive_data", "chat_type", p.ChatType)
 	}
@@ -305,9 +340,6 @@ func (g *whatsappGateway) handle(ctx context.Context, event *events.Message) {
 		logEvent("reply_context_missing", "chat_type", p.ChatType)
 	} else {
 		logEvent("reply_context_found", "chat_type", p.ChatType)
-	}
-	if err := g.respond(ctx, event.Info, p, addresses); err != nil && ctx.Err() == nil {
-		logEvent("message_processing_failed", "error", err.Error(), "chat_type", p.ChatType)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,14 +60,28 @@ type httpBackend struct {
 	mu                              sync.Mutex
 	failures                        int
 	openUntil                       time.Time
+	lastStatus                      string
 }
 
-func newBackend(url, token, model, prompt string, timeout time.Duration) *httpBackend {
-	return &httpBackend{url: url, token: token, model: model, systemPrompt: prompt,
-		completions: strings.Contains(url, "/chat/completions") || strings.Contains(url, "/v1/responses"),
+func newBackend(endpoint, token, model, prompt string, timeout time.Duration) *httpBackend {
+	parsed, _ := url.Parse(endpoint)
+	return &httpBackend{url: endpoint, token: token, model: model, systemPrompt: prompt,
+		completions: parsed != nil && strings.HasSuffix(strings.TrimRight(parsed.Path, "/"), "/chat/completions"),
 		client: &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}}}
+}
+
+func (b *httpBackend) status() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if time.Now().Before(b.openUntil) {
+		return "circuit_open"
+	}
+	if b.lastStatus == "" {
+		return "unknown"
+	}
+	return b.lastStatus
 }
 
 type completionMessage struct {
@@ -111,14 +126,21 @@ func (b *httpBackend) send(ctx context.Context, msg payload) (string, error) {
 		}
 		text, retry, err := b.request(ctx, msg.ChatID, body)
 		b.mu.Lock()
+		var rejected backendRejection
 		if err == nil {
 			b.failures = 0
 			b.openUntil = time.Time{}
+			b.lastStatus = "ok"
 		} else if ctx.Err() == nil {
-			b.failures++
-			if b.failures >= 5 && !time.Now().Before(b.openUntil) {
-				b.openUntil = time.Now().Add(30 * time.Second)
-				logEvent("backend_circuit_open", "cooldown_ms", 30000)
+			if errors.As(err, &rejected) {
+				b.lastStatus = "request_rejected"
+			} else {
+				b.lastStatus = "failed"
+				b.failures++
+				if b.failures >= 5 && !time.Now().Before(b.openUntil) {
+					b.openUntil = time.Now().Add(30 * time.Second)
+					logEvent("backend_circuit_open", "cooldown_ms", 30000)
+				}
 			}
 		}
 		b.mu.Unlock()
@@ -137,6 +159,12 @@ func (b *httpBackend) send(ctx context.Context, msg payload) (string, error) {
 		}
 	}
 	return "", errors.New("backend retries exhausted")
+}
+
+type backendRejection int
+
+func (status backendRejection) Error() string {
+	return fmt.Sprintf("backend HTTP %d", status)
 }
 
 func (b *httpBackend) request(ctx context.Context, chatID string, body []byte) (string, bool, error) {
@@ -167,7 +195,7 @@ func (b *httpBackend) request(ctx context.Context, chatID string, body []byte) (
 		return "", false, fmt.Errorf("backend HTTP %d; delivery unknown", res.StatusCode)
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return "", false, fmt.Errorf("backend HTTP %d", res.StatusCode)
+		return "", false, backendRejection(res.StatusCode)
 	}
 	const maxBytes = 128 * 1024
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))

@@ -133,13 +133,20 @@ func TestGatewayDispatchesOnlyVerifiedRecoveredDM(t *testing.T) {
 		SourceWebMsg:         &waWeb.WebMessageInfo{},
 		UnavailableRequestID: "recovery",
 	}
-	g.handle(ctx, &event)
+	g.enqueue(ctx, &event)
 	event.Info.Chat, event.Info.Sender = phone, phone
-	g.handle(ctx, &event)
+	g.enqueue(ctx, &event)
 	event.Info.ID = "unknown"
 	event.Info.Chat = types.NewJID(phone.User, types.HiddenUserServer)
 	event.Info.Sender = event.Info.Chat
-	g.handle(ctx, &event)
+	g.enqueue(ctx, &event)
+	workersDone := g.startWorkers(ctx)
+	g.stopAccepting()
+	select {
+	case <-workersDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not drain queued message")
+	}
 	if got := delivered.Load(); got != 1 {
 		t.Fatalf("backend received %d requests; want one", got)
 	}
@@ -226,6 +233,33 @@ func TestGatewayWorkersStopOnCancel(t *testing.T) {
 	}
 }
 
+func TestGatewayQueuesOnlyEligibleMessages(t *testing.T) {
+	store, err := openDeviceStore(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	g := newGateway(whatsmeow.NewClient(store.NewDevice(), nil), nil, 1)
+	sender := types.NewJID("628123456789", types.DefaultUserServer)
+	group := types.NewJID("123", types.GroupServer)
+	g.allowedUsers = map[string]struct{}{sender.User: {}}
+	send := func(chat, from types.JID, id, text string) {
+		g.enqueue(t.Context(), &events.Message{
+			Info:    types.MessageInfo{ID: id, MessageSource: types.MessageSource{Chat: chat, Sender: from}},
+			Message: &waE2E.Message{Conversation: proto.String(text)},
+		})
+	}
+	send(group, sender, "group", "no mention")
+	send(sender, types.NewJID("456", types.DefaultUserServer), "blocked", "hello")
+	send(sender, sender, "empty", "")
+	send(sender, sender, "valid", "hello")
+	send(sender, sender, "valid", "hello")
+	send(sender, sender, "limited", "hello again")
+	if got := g.pending.Load(); got != 1 {
+		t.Fatalf("queued %d messages, want one", got)
+	}
+}
+
 func TestDeviceStoreReopens(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -302,10 +336,12 @@ func TestBackendBlocksPrivateResolvedAddress(t *testing.T) {
 }
 
 func TestHealthContract(t *testing.T) {
-	var ready, stopping atomic.Bool
-	var pending atomic.Int32
-	pending.Store(2)
-	handler := healthHandler(&ready, &stopping, &pending)
+	var ready atomic.Bool
+	g := newGateway(nil, nil, 0)
+	g.pending.Store(2)
+	g.queueDropped.Store(3)
+	backend := newBackend("", "", "", "", time.Second)
+	handler := healthHandler(&ready, g, backend)
 	for _, tt := range []struct {
 		path   string
 		status int
@@ -321,7 +357,14 @@ func TestHealthContract(t *testing.T) {
 	handler.ServeHTTP(out, httptest.NewRequest("GET", "/readyz", nil))
 	var body map[string]any
 	if err := json.NewDecoder(out.Body).Decode(&body); err != nil || out.Code != 200 || body["ready"] != true ||
-		body["pending"] != float64(2) || body["version"] != version {
+		body["pending"] != float64(2) || body["version"] != version ||
+		body["backend_status"] != "unknown" || body["queue_dropped"] != float64(3) {
 		t.Fatalf("unexpected health contract: %v (%v)", body, err)
+	}
+	g.stopAccepting()
+	out = httptest.NewRecorder()
+	handler.ServeHTTP(out, httptest.NewRequest("GET", "/readyz", nil))
+	if out.Code != http.StatusServiceUnavailable {
+		t.Fatalf("gateway advertised readiness during drain: %d", out.Code)
 	}
 }

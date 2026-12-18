@@ -19,6 +19,8 @@ docker compose logs -f gateway
 
 Pindai QR di log container. Compose membangun image dari checkout dan menyimpan sesi di volume `whatsmeow-auth`. Pada host Linux, ganti `host.docker.internal` dengan nama service Docker atau alamat backend yang dapat dicapai dari container. Untuk run tanpa Compose, build image dengan `docker build -t ai-wa-gateway:go .` dan mount volume ke `/app/.whatsmeow_auth`.
 
+Untuk deploy pada server yang sudah memakai Cloudflare Tunnel/Nginx Proxy Manager dan Hermes, ikuti [panduan deployment single-node](docs/deployment.md). Panduan tersebut memakai image Docker Hub versi `2.0.0`, network backend privat, dan tidak mem-publish port gateway ke internet.
+
 ## Konfigurasi
 
 | Variabel | Kegunaan |
@@ -34,7 +36,7 @@ Pindai QR di log container. Compose membangun image dari checkout dan menyimpan 
 | `DISCONNECT_EXIT_MS` | Batas waktu koneksi putus sebelum proses exit agar orchestrator dapat restart. Default `60000` |
 | `WHATSMEOW_AUTH_DIR` | Lokasi sesi lokal. Default `.whatsmeow_auth`. Compose memakai lokasi default di `/app` |
 
-Proses membaca `.env` jika tersedia. Variabel dari shell atau container tetap diutamakan. `GET /healthz` menunjukkan proses hidup. `GET /readyz` mengembalikan `503` sampai akun WhatsApp terhubung.
+Proses membaca `.env` jika tersedia. Variabel dari shell atau container tetap diutamakan. `GET /healthz` menunjukkan proses hidup. `GET /readyz` mengembalikan `503` saat WhatsApp belum terhubung atau gateway sedang berhenti. Keduanya menampilkan `pending`, jumlah pesan yang dibuang karena antrean penuh sejak proses mulai (`queue_dropped`), dan `backend_status` berdasarkan request terakhir atau status circuit breaker.
 
 ## Inisialisasi backend
 
@@ -67,7 +69,7 @@ BACKEND_URL=https://n8n.example.com/webhook/whatsapp
 BACKEND_TOKEN=token-yang-sama-dengan-autentikasi-webhook
 ```
 
-Jika Webhook n8n tidak memakai autentikasi bearer, biarkan `BACKEND_TOKEN` kosong. Jika n8n berjalan pada container di Docker network yang sama, gunakan URL internal service, misalnya `http://n8n:5678/webhook/whatsapp`. Untuk n8n di host, gunakan `http://host.docker.internal:5678/webhook/whatsapp`. Saat backend berada di jaringan privat, set `ALLOW_PRIVATE_BACKEND=true` hanya jika memang diperlukan.
+Gateway mensyaratkan `BACKEND_TOKEN` non-kosong. Atur autentikasi Header Auth pada Webhook n8n untuk header `Authorization` dengan nilai `Bearer <BACKEND_TOKEN>`. Jika n8n berjalan pada container di Docker network yang sama, gunakan URL internal service, misalnya `http://n8n:5678/webhook/whatsapp`. Untuk n8n di host, gunakan `http://host.docker.internal:5678/webhook/whatsapp`. Saat backend berada di jaringan privat, set `ALLOW_PRIVATE_BACKEND=true` hanya jika memang diperlukan.
 
 Simpan konfigurasi lalu jalankan atau restart gateway:
 
@@ -109,7 +111,8 @@ Field `reply` berisi `message_id`, `sender_id`, dan `text` jika ada kutipan. ID 
 - Backend HTTP harus menerima request langsung. Redirect ditolak agar bearer token tidak diteruskan. Saat akses privat dimatikan, hostname yang meresolusi ke alamat privat juga ditolak. Nama service Docker internal memerlukan `ALLOW_PRIVATE_BACKEND=true`.
 - Gateway hanya mencoba ulang jika koneksi backend belum terbentuk. HTTP `429`, `5xx`, dan gangguan dengan status pengiriman yang belum diketahui tidak memicu retry otomatis. Fallback WhatsApp tanpa metadata mention hanya dilakukan bila server mengembalikan penolakan eksplisit.
 - Sinkronisasi riwayat biasa, edit, dan broadcast diabaikan. Pesan yang ditandai Whatsmeow sebagai hasil pemulihan tetap melalui aturan akses, mention, dan dedup biasa.
-- Antrean dan dedup pesan berada di memori. Gateway mencatat pesan yang ditolak saat antrean penuh. Restart dapat menghilangkan pesan yang masih antre dan menghapus catatan dedup.
+- Gateway memfilter pesan sebelum memasukkannya ke antrean. Antrean dan dedup berada di memori. Saat menerima sinyal stop dan WhatsApp terhubung, gateway berhenti menerima pesan baru dan memberi worker hingga dua menit untuk menuntaskan antrean. Crash, penghentian paksa, atau antrean yang belum selesai saat batas waktu tercapai bisa menyebabkan pesan hilang.
+- Circuit breaker menghitung kegagalan transport, respons backend yang tidak bisa diproses, dan HTTP 5xx. Penolakan HTTP 4xx, termasuk 429, dilaporkan sebagai `request_rejected` dan tidak menambah hitungan kegagalan.
 
 Simpan `.env` dan direktori sesi di lokasi privat. Redaksi dan filter permintaan akses privat adalah lapisan tambahan. Izin tool serta data yang bisa dibaca agent tetap dikontrol di Hermes atau n8n.
 

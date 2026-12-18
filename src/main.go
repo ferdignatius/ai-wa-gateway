@@ -29,6 +29,7 @@ import (
 )
 
 const version = "2.0.0"
+const shutdownDrainTimeout = 2 * time.Minute
 
 type config struct {
 	endpoint, token, model, prompt, host, port, authDir string
@@ -82,6 +83,9 @@ func validateBackendURL(raw string, allowPrivate bool) error {
 		(endpoint.Scheme != "http" && endpoint.Scheme != "https") {
 		return errors.New("backend URL must be an HTTP(S) URL without credentials")
 	}
+	if strings.HasSuffix(strings.TrimRight(endpoint.Path, "/"), "/v1/responses") {
+		return errors.New("backend URL /v1/responses is unsupported; use /v1/chat/completions or a webhook")
+	}
 	host := strings.ToLower(strings.TrimSuffix(endpoint.Hostname(), "."))
 	ip, _ := netip.ParseAddr(host)
 	ip = ip.Unmap()
@@ -116,24 +120,29 @@ func openDeviceStore(ctx context.Context, dir string) (*sqlstore.Container, erro
 	return sqlstore.New(ctx, "sqlite", dsn.String(), nil)
 }
 
-func healthHandler(ready, stopping *atomic.Bool, pending *atomic.Int32) http.Handler {
+func healthHandler(ready *atomic.Bool, gateway *whatsappGateway, backend *httpBackend) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/healthz" && r.URL.Path != "/readyz" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		isStopping := stopping.Load()
+		isStopping := gateway.stopping.Load()
 		isReady := ready.Load() && !isStopping
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/readyz" && !isReady {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 		_ = json.NewEncoder(w).Encode(struct {
-			Ready    bool   `json:"ready"`
-			Stopping bool   `json:"stopping"`
-			Pending  int32  `json:"pending"`
-			Version  string `json:"version"`
-		}{isReady, isStopping, pending.Load(), version})
+			Ready        bool   `json:"ready"`
+			Stopping     bool   `json:"stopping"`
+			Pending      int32  `json:"pending"`
+			Version      string `json:"version"`
+			Backend      string `json:"backend_status"`
+			QueueDropped uint64 `json:"queue_dropped"`
+		}{
+			Ready: isReady, Stopping: isStopping, Pending: gateway.pending.Load(),
+			Version: version, Backend: backend.status(), QueueDropped: gateway.queueDropped.Load(),
+		})
 	})
 }
 
@@ -182,30 +191,39 @@ func run(ctx context.Context, cfg config) error {
 	backend.client.Transport = transport
 	gateway := newGateway(client, backend, cfg.rate)
 	gateway.allowedUsers = cfg.allowedUsers
-	var ready, stopping atomic.Bool
-	workerCtx, cancelWorkers := context.WithCancel(context.WithoutCancel(ctx))
+	var ready atomic.Bool
+	var server *http.Server
 	defer func() {
-		stopping.Store(true)
+		if server != nil {
+			_ = server.Close()
+		}
+	}()
+	workerCtx, cancelWorkers := context.WithCancel(context.WithoutCancel(ctx))
+	workersDone := gateway.startWorkers(workerCtx)
+	defer func() {
+		gateway.stopAccepting()
 		logEvent("gateway_shutdown_started", "pending", gateway.pending.Load())
-		if ctx.Err() != nil {
-			deadline := time.Now().Add(3 * time.Second)
-			for gateway.pending.Load() > 0 && time.Now().Before(deadline) {
-				time.Sleep(50 * time.Millisecond)
+		if ctx.Err() != nil && ready.Load() {
+			timer := time.NewTimer(shutdownDrainTimeout)
+			defer timer.Stop()
+			select {
+			case <-workersDone:
+			case <-timer.C:
+				logEvent("gateway_shutdown_drain_timeout", "pending", gateway.pending.Load())
 			}
 		}
 		cancelWorkers()
 		client.Disconnect()
-		gateway.workers.Wait()
+		<-workersDone
 		logEvent("gateway_shutdown_completed")
 	}()
-	gateway.startWorkers(workerCtx)
 
 	life := make(chan string, 16)
 	handlerID := client.AddEventHandler(func(event any) {
 		switch value := event.(type) {
 		case *events.Message:
-			if ready.Load() && !stopping.Load() && ctx.Err() == nil && isLiveMessage(value) {
-				gateway.enqueue(value)
+			if ready.Load() && !gateway.stopping.Load() && ctx.Err() == nil {
+				gateway.enqueue(ctx, value)
 			}
 			return
 		case *events.Connected:
@@ -220,7 +238,7 @@ func run(ctx context.Context, cfg config) error {
 			ready.Store(false)
 			select {
 			case life <- "terminal":
-			case <-ctx.Done():
+			default:
 			}
 		}
 	})
@@ -230,10 +248,9 @@ func run(ctx context.Context, cfg config) error {
 	if err != nil {
 		return err
 	}
-	server := &http.Server{Handler: healthHandler(&ready, &stopping, &gateway.pending), ReadHeaderTimeout: 5 * time.Second}
+	server = &http.Server{Handler: healthHandler(&ready, gateway, backend), ReadHeaderTimeout: 5 * time.Second}
 	serverError := make(chan error, 1)
 	go func() { serverError <- server.Serve(listener) }()
-	defer server.Close()
 	logEvent("health_server_ready", "port", cfg.port)
 
 	var qrUpdates <-chan whatsmeow.QRChannelItem
@@ -252,7 +269,6 @@ func run(ctx context.Context, cfg config) error {
 	for {
 		select {
 		case <-ctx.Done():
-			stopping.Store(true)
 			return nil
 		case err := <-serverError:
 			return err
