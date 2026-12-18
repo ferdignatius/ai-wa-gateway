@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 130s
     ports:
-      - "${PORT:-3001}:${PORT:-3001}"
+      - "${PORT:-13001}:${PORT:-13001}"
     environment:
       TZ: ${TZ:-Asia/Jakarta}
       HERMES_ENABLED: ${HERMES_ENABLED:-true}
@@ -17,7 +17,7 @@ services:
       BACKEND_TOKEN: ${BACKEND_TOKEN:-}
       RATE_LIMIT: ${RATE_LIMIT:-100}
       WHATSAPP_ALLOWED_USERS: "${WHATSAPP_ALLOWED_USERS:-}"
-      PORT: ${PORT:-3001}
+      PORT: ${PORT:-13001}
       ALLOW_PRIVATE_BACKEND: ${ALLOW_PRIVATE_BACKEND:-false}
       DISCONNECT_EXIT_MS: ${DISCONNECT_EXIT_MS:-60000}
     volumes:

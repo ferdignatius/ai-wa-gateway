@@ -48,7 +48,7 @@ func envOr(key, fallback string) string {
 func readConfig() (config, error) {
 	cfg := config{endpoint: os.Getenv("BACKEND_URL"), token: os.Getenv("BACKEND_TOKEN"),
 		model: envOr("HERMES_MODEL", "hermes"), prompt: os.Getenv("HERMES_SYSTEM_PROMPT"),
-		host: envOr("HOST", "0.0.0.0"), port: envOr("PORT", "3001"),
+		host: envOr("HOST", "0.0.0.0"), port: envOr("PORT", "13001"),
 		authDir: envOr("WHATSMEOW_AUTH_DIR", ".whatsmeow_auth"), rate: 100, disconnectTimeout: time.Minute}
 	allowedUsers, err := parseAllowedUsers(os.Getenv("WHATSAPP_ALLOWED_USERS"))
 	if err != nil {
@@ -309,7 +309,7 @@ func main() {
 	})))
 	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
 		client := &http.Client{Timeout: 3 * time.Second}
-		res, err := client.Get("http://127.0.0.1:" + envOr("PORT", "3001") + "/healthz")
+		res, err := client.Get("http://127.0.0.1:" + envOr("PORT", "13001") + "/healthz")
 		if err != nil {
 			os.Exit(1)
 		}

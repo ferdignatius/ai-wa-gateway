@@ -7,7 +7,7 @@ Panduan ini menempatkan gateway WhatsApp di server yang sudah menjalankan Cloudf
 Gateway ini membuat koneksi keluar ke WhatsApp dan mengirim request ke API Hermes. Gateway tidak menyediakan API publik untuk menerima pesan dari internet. Karena itu:
 
 - Jangan tambahkan `wagateway-app` ke Cloudflare Tunnel atau buat Proxy Host NPM ke gateway.
-- Jangan publish port `3001` ke host. Docker healthcheck memeriksa `/healthz` dari dalam container.
+- Jangan publish port `13001` ke host. Docker healthcheck memeriksa `/healthz` dari dalam container.
 - Jangan tempatkan gateway hanya di `data-tier` yang tidak punya egress. Gateway harus bisa membuka koneksi keluar ke WhatsApp.
 - Izinkan DNS dan koneksi keluar TCP port `443` dari host/container gateway ke layanan WhatsApp. Jangan mengandalkan allowlist IP statis untuk endpoint WhatsApp.
 - Jangan hubungkan gateway ke `proxy-tier` jika tujuannya hanya mencapai Hermes. Gunakan network bridge privat `wa-backend-tier`, dan hubungkan hanya gateway serta Hermes (atau n8n jika dipilih sebagai backend).
@@ -57,7 +57,7 @@ Dari direktori repository di server:
 cp .env.example .env
 ```
 
-Edit `.env`; set secret sebenarnya dan isi allowlist DM. Contoh Hermes:
+Compose meneruskan pengaturan gateway dari `.env` melalui `env_file`. Isi token sebenarnya, URL internal backend, dan allowlist DM. Untuk Hermes di jaringan Docker server, gunakan contoh berikut.
 
 ```dotenv
 HERMES_ENABLED=true
@@ -66,13 +66,16 @@ HERMES_TOKEN=isi-dengan-API_SERVER_KEY-Hermes
 HERMES_MODEL=hermes
 WHATSAPP_ALLOWED_USERS=628123456789,628987654321
 ALLOW_PRIVATE_BACKEND=true
+PORT=13001
 ```
 
 Jangan commit atau bagikan `.env`. `ALLOW_PRIVATE_BACKEND=true` diperlukan karena API Hermes ada di private Docker network; batasi network tersebut ke service yang dipercaya. Allowlist melindungi DM saja. Dengan kebijakan gateway saat ini, anggota grup tetap dapat memanggil bot dengan mention.
 
 ## 3. Pull dan jalankan image
 
-File [docker-compose.server.yml](../docker-compose.server.yml) memakai image rilis `ferdignatius/ai-wa-gateway:2.0.0`, volume persisten, serta tidak membuka port host.
+File [docker-compose.server.yml](../docker-compose.server.yml) memakai image `ferdignatius/ai-wa-gateway:latest`, volume persisten, dan healthcheck internal.
+
+Gateway tidak mem-publish port healthcheck ke host. `PORT=13001` hanya dipakai di dalam container untuk healthcheck.
 
 ```sh
 docker compose --env-file .env -f docker-compose.server.yml pull
@@ -82,7 +85,7 @@ docker compose --env-file .env -f docker-compose.server.yml up -d
 Lihat QR pairing dari log:
 
 ```sh
-docker logs -f wagateway-app
+docker compose -f docker-compose.server.yml logs -f gateway
 ```
 
 Pindai QR melalui **WhatsApp → Perangkat tertaut → Tautkan perangkat**. Pairing hanya perlu dilakukan pertama kali. Volume `wa-gateway-whatsmeow-auth` mempertahankan session saat container direstart atau image diperbarui.
@@ -90,8 +93,8 @@ Pindai QR melalui **WhatsApp → Perangkat tertaut → Tautkan perangkat**. Pair
 ## 4. Verifikasi dan operasi
 
 ```sh
-docker inspect --format '{{.State.Health.Status}}' wagateway-app
-docker logs --since 10m wagateway-app
+docker compose -f docker-compose.server.yml ps gateway
+docker compose -f docker-compose.server.yml logs --since 10m gateway
 docker volume inspect wa-gateway-whatsmeow-auth
 ```
 

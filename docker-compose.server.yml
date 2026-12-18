@@ -1,7 +1,7 @@
 services:
   gateway:
-    image: ferdignatius/ai-wa-gateway:2.0.0
-    container_name: wagateway-app
+    image: ferdignatius/ai-wa-gateway:latest
+    container_name: ai-wa-gateway
     restart: unless-stopped
     stop_grace_period: 130s
     env_file:
@@ -9,18 +9,6 @@ services:
     environment:
       # The health server is only for the container's own Docker healthcheck.
       HOST: 127.0.0.1
-      HERMES_ENABLED: ${HERMES_ENABLED:-true}
-      HERMES_URL: ${HERMES_URL:-http://hermes:8642/v1/chat/completions}
-      HERMES_TOKEN: ${HERMES_TOKEN:-}
-      HERMES_MODEL: ${HERMES_MODEL:-hermes}
-      HERMES_SYSTEM_PROMPT: ${HERMES_SYSTEM_PROMPT:-}
-      BACKEND_URL: ${BACKEND_URL:-}
-      BACKEND_TOKEN: ${BACKEND_TOKEN:-}
-      RATE_LIMIT: ${RATE_LIMIT:-100}
-      WHATSAPP_ALLOWED_USERS: ${WHATSAPP_ALLOWED_USERS:-}
-      PORT: ${PORT:-3001}
-      ALLOW_PRIVATE_BACKEND: ${ALLOW_PRIVATE_BACKEND:-true}
-      DISCONNECT_EXIT_MS: ${DISCONNECT_EXIT_MS:-60000}
     volumes:
       - whatsmeow-auth:/app/.whatsmeow_auth
     networks:
@@ -39,7 +27,7 @@ services:
         max-file: "5"
 
 networks:
-  wa-backend-tier:
+  ai-wa-backend-tier:
     external: true
     name: wa-backend-tier
 

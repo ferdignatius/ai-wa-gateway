@@ -25,12 +25,12 @@ Untuk deploy pada server yang sudah memakai Cloudflare Tunnel/Nginx Proxy Manage
 
 | Variabel | Kegunaan |
 | --- | --- |
-| `HERMES_ENABLED` | Default `true`. Ketika `false`, gateway memakai `BACKEND_URL` dan `BACKEND_TOKEN` |
+| `HERMES_ENABLED` | `true` menghubungkan gateway ke Hermes yang sudah berjalan. Set `false` untuk memakai `BACKEND_URL` dan `BACKEND_TOKEN` |
 | `HERMES_URL`, `HERMES_TOKEN` | Endpoint dan bearer token Hermes. Ketika kosong, masing-masing memakai nilai `BACKEND_URL` atau `BACKEND_TOKEN` |
 | `BACKEND_URL`, `BACKEND_TOKEN` | Endpoint POST dan bearer token untuk n8n atau webhook HTTP |
 | `HERMES_MODEL`, `HERMES_SYSTEM_PROMPT` | Model default `hermes` dan system prompt opsional untuk format chat completions |
 | `ALLOW_PRIVATE_BACKEND` | Default `false`. Set `true` jika backend memang ada di localhost atau jaringan privat |
-| `HOST`, `PORT` | Bind health server. Default `0.0.0.0:3001`. Di Compose, `PORT` juga diteruskan ke host |
+| `HOST`, `PORT` | Bind health server. Default `0.0.0.0:13001`. Compose lokal mem-publish port yang sama ke host |
 | `RATE_LIMIT` | Maksimum pesan per jam per pengirim. Default `100`. Nilai `0` menonaktifkan batas ini |
 | `WHATSAPP_ALLOWED_USERS` | Nomor internasional yang boleh DM bot, dipisahkan dengan koma dan boleh diawali `+`. Default kosong menolak semua DM. Mode grup tetap memakai aturan mention |
 | `DISCONNECT_EXIT_MS` | Batas waktu koneksi putus sebelum proses exit agar orchestrator dapat restart. Default `60000` |
@@ -78,7 +78,7 @@ docker compose up --build -d
 docker compose logs -f gateway
 ```
 
-Periksa `http://localhost:3001/healthz` untuk status proses dan `/readyz` untuk status koneksi WhatsApp. Gateway memberi POST ke backend saat menerima pesan yang lolos aturan akses; uji dengan nomor allowlist atau mention grup setelah WhatsApp tertaut.
+Periksa `http://localhost:13001/healthz` untuk status proses dan `/readyz` untuk status koneksi WhatsApp. Gateway memberi POST ke backend saat menerima pesan yang lolos aturan akses; uji dengan nomor allowlist atau mention grup setelah WhatsApp tertaut.
 
 Gateway mempertahankan kontrak payload untuk kedua backend. Hermes menerima format OpenAI di `/v1/chat/completions`, menyertakan kutipan pada pesan user, dan memakai ID chat untuk header `X-Hermes-Session-Key` serta `X-Hermes-Session-Id`. Balasan dibaca dari `choices[0].message.content`. n8n menerima objek JSON di bawah dan membalas melalui field `text`.
 
