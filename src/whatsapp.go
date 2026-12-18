@@ -168,6 +168,7 @@ type whatsappGateway struct {
 	queueDropped atomic.Uint64
 	queueMu      sync.Mutex
 	stopping     atomic.Bool
+	sendSlot     chan struct{}
 	queues       [4]chan queuedMessage
 	workers      sync.WaitGroup
 }
@@ -185,14 +186,34 @@ func parseAllowedUsers(raw string) (map[string]struct{}, error) {
 	}
 	for _, entry := range strings.Split(raw, ",") {
 		phone := strings.TrimPrefix(strings.TrimSpace(entry), "+")
-		if phone == "" || len(phone) > 15 || phone[0] == '0' || strings.ContainsFunc(phone, func(r rune) bool {
-			return r < '0' || r > '9'
-		}) {
+		if !validPhone(phone) {
 			return nil, errors.New("WHATSAPP_ALLOWED_USERS must contain comma-separated international phone numbers")
 		}
 		users[phone] = struct{}{}
 	}
 	return users, nil
+}
+
+func validPhone(phone string) bool {
+	return phone != "" && len(phone) <= 15 && phone[0] != '0' && !strings.ContainsFunc(phone, func(r rune) bool {
+		return r < '0' || r > '9'
+	})
+}
+
+func (g *whatsappGateway) sendText(ctx context.Context, phone, text string) (string, error) {
+	select {
+	case g.sendSlot <- struct{}{}:
+		defer func() { <-g.sendSlot }()
+	default:
+		return "", errSendBusy
+	}
+	if g.stopping.Load() || !g.client.IsConnected() || !g.client.IsLoggedIn() {
+		return "", whatsmeow.ErrNotLoggedIn
+	}
+	jid := types.NewJID(phone, types.DefaultUserServer)
+	response, err := g.client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(text)},
+		whatsmeow.SendRequestExtra{Timeout: sendTimeout})
+	return response.ID, err
 }
 
 func (g *whatsappGateway) allowsSender(msg incoming) bool {
@@ -209,7 +230,8 @@ func (g *whatsappGateway) allowsSender(msg incoming) bool {
 
 func newGateway(client *whatsmeow.Client, backend *httpBackend, rate int) *whatsappGateway {
 	g := &whatsappGateway{client: client, backend: backend, rate: rate,
-		guard: admission{seen: make(map[string]struct{}), senders: make(map[string]senderWindow)}}
+		sendSlot: make(chan struct{}, 1),
+		guard:    admission{seen: make(map[string]struct{}), senders: make(map[string]senderWindow)}}
 	for index := range g.queues {
 		g.queues[index] = make(chan queuedMessage, 25)
 	}
@@ -375,6 +397,15 @@ func (g *whatsappGateway) respond(ctx context.Context, info types.MessageInfo, p
 		out = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 			Text: proto.String(reply), ContextInfo: &waE2E.ContextInfo{MentionedJID: mentions},
 		}}
+	}
+	select {
+	case g.sendSlot <- struct{}{}:
+		defer func() { <-g.sendSlot }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if _, err := g.client.SendMessage(ctx, info.Chat, out); err != nil {
 		if len(mentions) != 0 {

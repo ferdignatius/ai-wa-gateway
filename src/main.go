@@ -36,6 +36,7 @@ type config struct {
 	rate                                                int
 	disconnectTimeout                                   time.Duration
 	allowedUsers                                        map[string]struct{}
+	sendToken, sendPort                                 string
 }
 
 func envOr(key, fallback string) string {
@@ -73,6 +74,17 @@ func readConfig() (config, error) {
 	}
 	if port, err := strconv.Atoi(cfg.port); err != nil || port < 1 || port > 65535 {
 		return cfg, errors.New("PORT must be between 1 and 65535")
+	}
+	if cfg.sendToken = os.Getenv("WHATSAPP_SEND_TOKEN"); cfg.sendToken != "" {
+		cfg.sendPort = envOr("WHATSAPP_SEND_PORT", "13002")
+		port, portErr := strconv.Atoi(cfg.sendPort)
+		healthPort, _ := strconv.Atoi(cfg.port)
+		if portErr != nil || port < 1 || port > 65535 || port == healthPort {
+			return cfg, errors.New("WHATSAPP_SEND_PORT must be between 1 and 65535 and differ from PORT")
+		}
+		if !validSendToken(cfg.sendToken) || cfg.sendToken == cfg.token {
+			return cfg, errors.New("WHATSAPP_SEND_TOKEN must be a separate token without whitespace")
+		}
 	}
 	return cfg, nil
 }
@@ -249,9 +261,35 @@ func run(ctx context.Context, cfg config) error {
 		return err
 	}
 	server = &http.Server{Handler: healthHandler(&ready, gateway, backend), ReadHeaderTimeout: 5 * time.Second}
-	serverError := make(chan error, 1)
+	serverError := make(chan error, 2)
 	go func() { serverError <- server.Serve(listener) }()
 	logEvent("health_server_ready", "port", cfg.port)
+
+	if cfg.sendToken != "" {
+		sendListener, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", cfg.sendPort))
+		if err != nil {
+			return fmt.Errorf("WhatsApp send listener: %w", err)
+		}
+		sendServer := &http.Server{
+			Handler: newSendHandler(cfg.sendToken, cfg.allowedUsers, func() bool {
+				return ctx.Err() == nil && ready.Load() && !gateway.stopping.Load()
+			}, gateway.sendText),
+			ReadHeaderTimeout: 3 * time.Second,
+			ReadTimeout:       5 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       30 * time.Second,
+			MaxHeaderBytes:    8 * 1024,
+		}
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), sendTimeout+time.Second)
+			defer cancel()
+			if sendServer.Shutdown(shutdownCtx) != nil {
+				_ = sendServer.Close()
+			}
+		}()
+		go func() { serverError <- sendServer.Serve(sendListener) }()
+		logEvent("send_server_ready", "port", cfg.sendPort)
+	}
 
 	var qrUpdates <-chan whatsmeow.QRChannelItem
 	if device.ID == nil {

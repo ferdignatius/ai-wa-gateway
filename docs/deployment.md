@@ -112,6 +112,34 @@ docker compose --env-file .env -f docker-compose.server.yml up -d
 
 Backup session sebelum menarik pembaruan `latest` dan deploy image secara manual. Untuk rollback ke versi Go sebelumnya, ubah tag image ke versi tersebut dan jangan jalankan dua replika bersamaan. Session Baileys versi Node tidak dapat dipakai sebagai rollback session Whatsmeow; perpindahan kembali ke Node memerlukan session lamanya dan mungkin pairing ulang.
 
+## Kirim pengingat WhatsApp dari cron Hermes
+
+Isi `WHATSAPP_SEND_TOKEN` dengan token acak tersendiri di `.env` gateway. Simpan token yang sama sebagai secret yang bisa dibaca job Hermes. Dengan Compose server, Hermes dan gateway harus berbagi network `wa-backend-tier`. Port kirim default `13002` hanya perlu dijangkau melalui network Docker. Biarkan port tersebut tanpa pemetaan ke host dan tanpa proxy publik.
+
+Jalankan pola ini dari job Hermes. Ganti nomor dengan salah satu nomor di `WHATSAPP_ALLOWED_USERS`. Gunakan ID unik untuk setiap jadwal pengiriman dan pakai kembali ID yang sama untuk semua retry pengiriman tersebut.
+
+```sh
+curl --fail-with-body --silent --show-error --max-time 15 \
+  -X POST http://ai-wa-gateway:13002/send \
+  -H "Authorization: Bearer ${WHATSAPP_SEND_TOKEN}" \
+  -H "Idempotency-Key: ${REMINDER_DELIVERY_ID}" \
+  -H 'Content-Type: application/json' \
+  --data '{"to":"628123456789","text":"Pengingat rapat jam 09.00"}'
+```
+
+Gateway membalas `200` dengan `message_id` setelah WhatsApp mengakui pengiriman. Teks maksimal 4096 karakter.
+
+| Respons | Tindakan job |
+| --- | --- |
+| `503 whatsapp_not_ready` | Coba lagi dengan ID dan isi yang sama setelah WhatsApp tersambung. |
+| `503 send_busy` | Tunggu, lalu coba lagi dengan ID dan isi yang sama. Jalur kirim sedang dipakai dan pengingat belum dikirim. |
+| `409 send_in_progress` | Tunggu, lalu coba lagi dengan ID dan isi yang sama. |
+| `409 idempotency_key_conflict` | Perbaiki ID yang dipakai untuk dua pesan berbeda. |
+| `502 delivery_unknown` | Cek hasilnya sebelum mengirim ulang. Gateway menyimpan status ini untuk ID yang sama. |
+| `503 idempotency_capacity_reached` | Tunda job. Gateway sudah menyimpan 4096 ID dan akan menerima ID baru setelah catatan lama kedaluwarsa. |
+
+Hasil per ID disimpan di memori selama 24 jam dan hilang saat proses restart. Setelah restart atau catatan kedaluwarsa, cek hasil pengiriman yang belum pasti sebelum memakai ulang ID.
+
 ## Jika backend-nya n8n
 
 Webhook n8n harus berada di `wa-backend-tier`. Ubah `.env` gateway:
